@@ -119,6 +119,14 @@ fn liveSiblingProtocol(self: *Indexer, protocol: models.Protocol) ?models.Protoc
     return if (synced != null) sibling else null;
 }
 
+/// Open or close the GraphQL sync gate (storage/sync_readiness.zig) for `protocols`.
+fn markSyncReady(self: *Indexer, protocols: []const models.Protocol, ready: bool) void {
+    for (protocols) |protocol| {
+        self.database.setSyncReady(protocol, ready) catch |err|
+            std.log.err("Failed to mark {s} sync readiness={}: {}", .{ protocol.toString(), ready, err });
+    }
+}
+
 pub fn start(self: *Indexer) !void {
     std.log.info("Indexer starting...", .{});
 
@@ -133,6 +141,7 @@ pub fn start(self: *Indexer) !void {
     if (!self.initial_sync_complete.load(.acquire) and
         syncGapWantsIndexDrop(self, &.{ .v1, .v2 }, self.v1_client))
     {
+        markSyncReady(self, &.{ .v1, .v2 }, false);
         self.database.dropSyncIndexes() catch |err| {
             std.log.warn("Failed to drop sync indexes (non-fatal): {}", .{err});
         };
@@ -237,6 +246,8 @@ pub fn start(self: *Indexer) !void {
                 std.log.info("Initial sync complete - starting 8 webhook workers", .{});
                 wm.startWorkers(8) catch |err| std.log.err("webhook workers failed to start: {}", .{err});
             }
+
+            markSyncReady(self, &.{ .v1, .v2 }, true);
         }
 
         // Best-effort finality signalling (Task 09); no-op unless FINALITY_ENABLED.
@@ -328,6 +339,7 @@ pub fn startSingleProtocol(self: *Indexer, protocol: models.Protocol) !void {
         syncGapWantsIndexDrop(self, &.{protocol}, client))
     {
         self.bulk_sync = true;
+        markSyncReady(self, &.{protocol}, false);
         if (liveSiblingProtocol(self, protocol)) |sibling| {
             std.log.info("{s} is live in this database - keeping shared indexes for the {s} bulk sync", .{ sibling.toString(), protocol.toString() });
             self.database.ensureSyncPathIndexes();
@@ -433,6 +445,8 @@ pub fn startSingleProtocol(self: *Indexer, protocol: models.Protocol) !void {
                         std.log.err("Failed to relink migrated V2 names: {}", .{err});
                     };
                 }
+
+                markSyncReady(self, &.{protocol}, true);
             }
         } else |err| {
             handleSyncError(self, &watchdog, protocol, err);
