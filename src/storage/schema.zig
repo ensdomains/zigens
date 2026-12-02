@@ -392,39 +392,45 @@ pub fn migrate(self: *Database) !void {
         // (No undo capture: migrate() runs before reorg_undo.ensureSchema, and
         // no cursor can exist during bootstrap — the trigger path captures
         // nothing here either, since triggers install after migrate.)
-        try self.exec(
-            \\DELETE FROM names
-            \\WHERE namehash = '0x0000000000000000000000000000000000000000000000000000000000000000'
-            \\  AND parent_namehash = ''
-        );
-        const root_sql = try self.upsertExprSql(
-            self.allocator,
-            "names",
-            &.{ "protocol", "name", "namehash", "label", "label_hash", "parent_name", "parent_namehash", "registry", "owner", "resolver", "token_id", "canonical_id", "token_version", "created_block", "created_at", "updated_block", "updated_at" },
-            &.{
-                "'v1'",
-                "''",
-                "'0x0000000000000000000000000000000000000000000000000000000000000000'",
-                "''",
-                "'0x0000000000000000000000000000000000000000000000000000000000000000'",
-                "''",
-                "'0x0000000000000000000000000000000000000000000000000000000000000000'",
-                "'0x0000000000000000000000000000000000000000'",
-                "'0x0000000000000000000000000000000000000000'",
-                "'0x0000000000000000000000000000000000000000'",
-                "'0'",
-                "'0'",
-                "0",
-                "0",
-                "0",
-                "0",
-                "0",
-            },
-            .ignore,
-        );
-        defer self.allocator.free(root_sql);
-        try self.exec(root_sql);
+        try ensureRootName(self);
     }
+}
+
+/// The synthetic V1 root row (namehash 0x00…00): no event creates it, so it is seeded
+/// here at startup and again after a V1 rebuild clears the V1 rows.
+pub fn ensureRootName(self: *Database) !void {
+    try self.exec(
+        \\DELETE FROM names
+        \\WHERE namehash = '0x0000000000000000000000000000000000000000000000000000000000000000'
+        \\  AND parent_namehash = ''
+    );
+    const root_sql = try self.upsertExprSql(
+        self.allocator,
+        "names",
+        &.{ "protocol", "name", "namehash", "label", "label_hash", "parent_name", "parent_namehash", "registry", "owner", "resolver", "token_id", "canonical_id", "token_version", "created_block", "created_at", "updated_block", "updated_at" },
+        &.{
+            "'v1'",
+            "''",
+            "'0x0000000000000000000000000000000000000000000000000000000000000000'",
+            "''",
+            "'0x0000000000000000000000000000000000000000000000000000000000000000'",
+            "''",
+            "'0x0000000000000000000000000000000000000000000000000000000000000000'",
+            "'0x0000000000000000000000000000000000000000'",
+            "'0x0000000000000000000000000000000000000000'",
+            "'0x0000000000000000000000000000000000000000'",
+            "'0'",
+            "'0'",
+            "0",
+            "0",
+            "0",
+            "0",
+            "0",
+        },
+        .ignore,
+    );
+    defer self.allocator.free(root_sql);
+    try self.exec(root_sql);
 }
 
 /// Drop non-essential indexes for faster bulk inserts during initial sync.

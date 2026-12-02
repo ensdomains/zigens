@@ -102,6 +102,9 @@ pub const Indexer = struct {
     /// database with a live protocol keeps the shared indexes while still
     /// bulk-syncing.
     bulk_sync: bool = false,
+    /// Set while `--backfill` re-dispatches raw_logs, so the replayed logs are not
+    /// captured a second time.
+    replaying_raw_logs: bool = false,
     rainbow_probe_ns: u64 = 0,
     // Cached V1 token_id → label mappings (populated on miss from DB)
     v1_label_cache: std.StringHashMap([]const u8),

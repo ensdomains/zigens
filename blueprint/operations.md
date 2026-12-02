@@ -37,6 +37,13 @@ registrations, accounts, registries, roles) from stored events and exits. The
 result is byte-identical to what live indexing produced, on SQLite and
 PostgreSQL alike.
 
+V1 is rebuilt from `raw_logs` rather than from `events`: every log a V1 handler
+received is stored as fetched, and `--backfill` feeds those logs back through
+the live V1 dispatch. A fix to a V1 handler or decoder therefore applies to the
+whole history without re-fetching the chain, including events the old code
+failed to decode. Capture is on by default (`RAW_LOG_CACHE`); with it off, V1
+`--backfill` refuses to run rather than clear data it cannot rebuild.
+
 ## Reorgs
 
 Handled automatically: near-tip writes carry an undo-log with per-block

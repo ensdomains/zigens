@@ -592,6 +592,7 @@ pub const Database = struct {
     pub const probeLiveness = sync.probeLiveness;
     pub const ensureSyncPathIndexes = schema.ensureSyncPathIndexes;
     pub const migrate = schema.migrate;
+    pub const ensureRootName = schema.ensureRootName;
     pub const loadSchemaFiles = schema.loadSchemaFiles;
     pub const registerSubregistry = sync.registerSubregistry;
     pub const registerSubregistriesBatch = sync.registerSubregistriesBatch;

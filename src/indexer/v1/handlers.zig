@@ -243,6 +243,8 @@ pub fn handleV1NewOwner(self: *Indexer, protocol: models.Protocol, log: rpc.Log)
     } else if (try names_storage.getNameByNamehashAndProtocol(self.database, parent_node, .v1)) |parent_record| {
         parent_record_to_free = parent_record;
         parent_name_str = parent_record.name;
+    } else if (parent_node.eql(self.root_node)) {
+        parent_name_str = self.root_name;
     }
 
     self.newowner_phase_ns[1] += zsys.nanoTimestamp() - ph_t;
