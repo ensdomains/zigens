@@ -78,6 +78,20 @@ fn isFromLegacyRegistry(self: *const Indexer, log_address: Address) bool {
     return legacy.eql(log_address);
 }
 
+/// Subgraph parity (the EnsRegistryOld handlers): once a node has a record in the
+/// 2020 registry, that registry is authoritative and the legacy registry's events
+/// for it are ignored. A node with no row yet, or a row only the legacy registry
+/// has written, takes the event.
+pub fn legacyEventSuperseded(self: *Indexer, log_address: Address, node: Hash) !bool {
+    if (!isFromLegacyRegistry(self, log_address)) return false;
+    if (self.write_buffer.active) {
+        if (self.write_buffer.pendingNewName(.v1, node)) |pr| return !pr.is_legacy;
+    }
+    var row = (try names_storage.getNameByNamehashAndProtocol(self.database, node, .v1)) orelse return false;
+    defer row.deinit(self.allocator);
+    return !row.is_legacy;
+}
+
 /// Handle V1 ENS Registry NewOwner event
 /// NewOwner(bytes32 indexed node, bytes32 indexed label, address owner)
 /// This event is emitted when a subdomain is created
@@ -100,10 +114,6 @@ pub fn handleV1NewOwner(self: *Indexer, protocol: models.Protocol, log: rpc.Log)
     var owner_buf: [42]u8 = undefined;
     const owner_hex = owner.toHexBuf(&owner_buf);
 
-    // Record the new owner as an Account on first observation. Skip the
-    // zero-address sentinel (burned/cleared, not a real account holder).
-    utils.recordAccountObservation(self, protocol, owner, log);
-
     // Compute the subdomain namehash: keccak256(parent_node + labelhash)
     var subdomain_input: [64]u8 = undefined;
     @memcpy(subdomain_input[0..32], &parent_node.bytes);
@@ -123,11 +133,19 @@ pub fn handleV1NewOwner(self: *Indexer, protocol: models.Protocol, log: rpc.Log)
         parent_hex, labelhash_hex, subdomain_hex, owner_hex,
     });
 
-    // V1 migration block - before this, we're in the temporary registrar period
+    if (try legacyEventSuperseded(self, log.address, subdomain_namehash)) return;
+    const is_legacy = isFromLegacyRegistry(self, log.address);
+
+    // Record the new owner as an Account on first observation. Skip the
+    // zero-address sentinel (burned/cleared, not a real account holder).
+    utils.recordAccountObservation(self, protocol, owner, log);
+
+    // Before the 2020 migration a .eth 2LD's label is often only learned later
+    // (controller events, v1_labels): remember it for backfillPreMigrationNames.
     const v1_migration_block = self.config.v1_contracts.v1_migration_block;
     const is_pre_migration = v1_migration_block > 0 and log.block_number < v1_migration_block;
 
-    if (is_pre_migration) {
+    if (is_pre_migration and parent_node.eql(self.root_node)) {
         std.log.debug("Storing pre-migration NewOwner for backfill: namehash={s} labelhash={s}", .{ subdomain_hex, labelhash_hex });
 
         const Query = db.Query;
@@ -150,21 +168,14 @@ pub fn handleV1NewOwner(self: *Indexer, protocol: models.Protocol, log: rpc.Log)
         try q.bindInt64(@intCast(log.log_index));
         try q.bindInt64(try self.getBlockTimestamp(protocol, log.block_number, log.block_timestamp));
         try q.exec();
-
-        // Sibling parity: Transfer/NewResolver/NewTTL emit events rows in this
-        // era; NewOwner silently didn't - the events feed had a hole for the
-        // most common pre-migration event (readiness review, 2026-06-06).
-        const pre_event_data = try std.fmt.allocPrint(self.allocator, "{{\"parentNode\":\"{s}\",\"labelhash\":\"{s}\",\"subdomain\":\"{s}\",\"owner\":\"{s}\"}}", .{
-            parent_hex, labelhash_hex, subdomain_hex, owner_hex,
-        });
-        try utils.emitEvent(self, protocol, log, .transfer, null, subdomain_namehash, pre_event_data);
-
-        return;
     }
 
-    // .eth 2LDs are handled by BaseRegistrar NameRegistered — skip
-    if (parent_node.eql(self.root_node)) {
+    // .eth 2LDs on the 2020 registry are written by BaseRegistrar NameRegistered;
+    // the registry event only marks a row the legacy registry created as migrated.
+    // On the legacy registry there is no indexed registrar, so the event creates it.
+    if (parent_node.eql(self.root_node) and !is_legacy) {
         std.log.debug("V1 NewOwner for .eth 2LD (skipping - handled by BaseRegistrar): labelhash={s}", .{labelhash_hex});
+        names_storage.updateNameIsLegacy(self.database, subdomain_namehash, false) catch {};
         return;
     }
 
@@ -250,8 +261,12 @@ pub fn handleV1NewOwner(self: *Indexer, protocol: models.Protocol, log: rpc.Log)
     if (try names_storage.getNameByNamehashAndProtocol(self.database, subdomain_namehash, .v1)) |existing| {
         // Name already exists — update owner
         var existing_mut = existing;
+        const was_legacy = existing_mut.is_legacy;
         existing_mut.deinit(self.allocator);
         try names_storage.updateNameOwner(self.database, .v1, subdomain_namehash, owner);
+        if (was_legacy and !is_legacy) {
+            try names_storage.updateNameIsLegacy(self.database, subdomain_namehash, false);
+        }
 
         // Subgraph parity: when V1 NewOwner repoints to the zero address, the
         // name is considered burned. If the row is also fully cleared
@@ -308,7 +323,7 @@ pub fn handleV1NewOwner(self: *Indexer, protocol: models.Protocol, log: rpc.Log)
             .wrapper_expiry = null,
             .is_v1_name = true,
             .v1_label_hash = null,
-            .is_legacy = isFromLegacyRegistry(self, log.address),
+            .is_legacy = is_legacy,
         };
         defer name.deinit(self.allocator);
 
@@ -361,6 +376,8 @@ pub fn handleV1RegistryTransfer(self: *Indexer, protocol: models.Protocol, log: 
     const node_hex = node.toHexBuf(&node_buf);
     var owner_buf: [42]u8 = undefined;
     const owner_hex = owner.toHexBuf(&owner_buf);
+
+    if (try legacyEventSuperseded(self, log.address, node)) return;
 
     utils.recordAccountObservation(self, protocol, owner, log);
 
@@ -426,6 +443,8 @@ pub fn handleV1NewResolver(self: *Indexer, protocol: models.Protocol, log: rpc.L
     const resolver_hex = resolver.toHexBuf(&resolver_buf);
 
     std.log.debug("V1 NewResolver: node={s} resolver={s}", .{ node_hex, resolver_hex });
+
+    if (!node.eql(constants.WellKnown.root_namehash) and try legacyEventSuperseded(self, log.address, node)) return;
 
     // The subgraph upserts a Domain row here (Registry.ts:229-285), but it has
     // a queryable typed Domain model where an orphan row is at least
@@ -553,6 +572,8 @@ pub fn handleV1NewTTL(self: *Indexer, protocol: models.Protocol, log: rpc.Log) !
     const node_hex = node.toHexBuf(&node_buf);
 
     std.log.debug("V1 NewTTL: node={s} ttl={d}", .{ node_hex, ttl });
+
+    if (try legacyEventSuperseded(self, log.address, node)) return;
 
     // Persist TTL on the Name row. No-op if the row doesn't exist yet —
     // V1 NewTTL on an unregistered node has nothing to attach to.
@@ -964,8 +985,15 @@ fn writeBaseRegistrarRegistration(self: *Indexer, protocol: models.Protocol, log
     const token_id_hex = try utils.tokenIdToHex(self.allocator, token_id);
     defer self.allocator.free(token_id_hex);
 
-    // Try to look up the label from cache (falls back to DB on miss)
-    const maybe_label = try self.getCachedV1Label(token_id_hex);
+    // Try to look up the label from cache (falls back to DB on miss), then the
+    // rainbow table like the subgraph's registrar handler. The 2020 migration
+    // re-registered every .eth 2LD with no controller event, and the upsert below
+    // would otherwise replace a label the legacy registry row already resolved.
+    const maybe_label = (try self.getCachedV1Label(token_id_hex)) orelse blk: {
+        var token_hash: Hash = undefined;
+        std.mem.writeInt(u256, &token_hash.bytes, token_id, .big);
+        break :blk self.resolveLabel(token_hash);
+    };
 
     if (maybe_label) |label| {
         // label is owned by the cache, do not free

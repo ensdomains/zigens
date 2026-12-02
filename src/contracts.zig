@@ -119,7 +119,7 @@ pub const ContractAddresses = struct {
 
     // V1 historical markers (mainnet specific; 0 on testnets)
     temp_registrar_start_block: u64, // Temporary Registrar deployment (May 2017)
-    v1_migration_block: u64, // V1 Permanent Registrar deployment (May 2019)
+    v1_migration_block: u64, // 2020 registry migration: ENSRegistryWithFallback + current BaseRegistrar (Jan 2020)
     name_wrapper_deployment_block: u64, // Name Wrapper deployment (September 2022)
 };
 
@@ -197,7 +197,7 @@ fn mainnetAddresses() ContractAddresses {
         .temporary_registrar = Address.fromHex("0x6090A6e47849629b7245Dfa1Ca21D94cd15878Ef") catch unreachable,
 
         // V1 Mainnet Contracts (ENS V1 - Current Production)
-        .old_ens_registry = Address.fromHex("0x314159265dD8dbb310642f98f50C066173C1259b") catch unreachable, // Pre-migration registry (2017-2020)
+        .old_ens_registry = Address.fromHex("0x314159265dD8dbb310642f98f50C066173C1259b") catch unreachable, // Legacy registry; still serves every node not migrated to ens_registry
         .old_public_resolver = Address.fromHex("0x112234455c3a32fd11230c42e7bccd4a84e02010") catch unreachable, // Legacy public resolver (2017)
         .ens_registry = Address.fromHex("0x00000000000C2E074eC69A0dFb2997BA6C7d2e1e") catch unreachable,
         .base_registrar = Address.fromHex("0x57f1887a8BF19b14fC0dF6Fd9B2acc9Af147eA85") catch unreachable,
@@ -225,16 +225,16 @@ fn mainnetAddresses() ContractAddresses {
 
         // Deployment blocks
         // ENS Registry + Temporary Registrar deployed in block 3327417 (May 2017)
-        // V1 Permanent Registrar (Base Registrar) deployed in block 9380410 (May 2019 migration)
+        // ENSRegistryWithFallback (9380380) and the current BaseRegistrar (9380410) deployed in the Jan 2020 migration
         // Name Wrapper deployed in block 15628465 (September 2022)
         // ENSv2 first indexed contract (LabelStore) deployed in block 26105294 (October 2026,
         // verified on-chain via eth_getCode)
-        .v1_deployment_block = 9380410, // V1 Permanent Registrar deployment (migration from temporary)
+        .v1_deployment_block = 9380410, // current BaseRegistrar deployment (Jan 2020 migration)
         .v2_deployment_block = 26105294, // ENSv2 deployment
 
         // Historical block markers (mainnet specific)
         .temp_registrar_start_block = 3327417, // Temporary Registrar deployment (May 2017)
-        .v1_migration_block = 9380410, // V1 Permanent Registrar deployment (May 2019)
+        .v1_migration_block = 9380410, // Jan 2020 registry migration
         .name_wrapper_deployment_block = 15628465, // Name Wrapper deployment (September 2022)
 
         .universal_resolver = Address.fromHex("0xcffd2ae680cd110d28739a70922636b5937b022b") catch unreachable, // ManagedUniversalResolverProxy; 0xeEeE…EeEe forwards here after the DAO switch
