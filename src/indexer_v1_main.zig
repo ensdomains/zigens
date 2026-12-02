@@ -126,9 +126,10 @@ pub fn main(init: std.process.Init) !void {
 
     switch (mode) {
         .backfill => {
-            std.log.info("Running in --backfill mode: rebuilding names from stored events", .{});
+            std.log.info("Running in --backfill mode: rebuilding V1 from the stored raw logs", .{});
             try idx.clearReplayStatus();
             try idx.replayEventsToRebuildNames();
+            try idx.replayAccountsCore();
             try idx.writeReplayStatus();
             std.log.info("Backfill complete. Exiting.", .{});
         },

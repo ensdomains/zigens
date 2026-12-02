@@ -60,6 +60,7 @@ const conflict_keys = std.StaticStringMap([]const []const u8).initComptime(.{
     .{ "resolver_kinds", &[_][]const u8{ "protocol", "resolver" } },
     .{ "reverse_records", &[_][]const u8{ "protocol", "address" } },
     .{ "unknown_labels", &[_][]const u8{ "labelhash", "parent_node" } },
+    .{ "raw_logs", &[_][]const u8{ "protocol", "block_number", "log_index" } },
     // Resolution cache — created via resolve/cache.zig `ensureSchema` (not the
     // drop-and-reindex base schema, so it appears here rather than being derived
     // from schema/schema.sql). Its composite PRIMARY KEY is the ON CONFLICT target.
@@ -116,6 +117,7 @@ test "conflictColsFor matches every schema-derived key" {
         .{ "resolver_kinds", &[_][]const u8{ "protocol", "resolver" } },
         .{ "reverse_records", &[_][]const u8{ "protocol", "address" } },
         .{ "unknown_labels", &[_][]const u8{ "labelhash", "parent_node" } },
+        .{ "raw_logs", &[_][]const u8{ "protocol", "block_number", "log_index" } },
         .{ "resolution_cache", &[_][]const u8{ "chain_id", "target", "selector_key", "arg_hash", "block_dep_hash" } },
         .{ "finality_state", &[_][]const u8{ "chain_id", "tier" } },
     };
