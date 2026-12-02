@@ -7,6 +7,7 @@ const Hash = @import("../../types/hash.zig").Hash;
 const Address = @import("../../types/address.zig").Address;
 const names_storage = @import("../../storage/names.zig");
 const v1_names = @import("../../utils/v1_names.zig");
+const json = @import("../../utils/json.zig");
 const LabelBackfill = @import("../label_backfill.zig").LabelBackfill;
 const Indexer = @import("../indexer.zig").Indexer;
 
@@ -233,7 +234,7 @@ pub fn backfillMissingEth2LDNames(self: *Indexer) !void {
     const query_sql =
         \\SELECT l.token_id, l.label, l.namehash, l.first_seen_block, l.first_seen_tx, l.source
         \\FROM v1_labels l
-        \\LEFT JOIN names n ON l.namehash = n.namehash
+        \\LEFT JOIN names n ON l.namehash = n.namehash AND n.protocol = 'v1'
         \\WHERE n.namehash IS NULL
     ;
 
@@ -270,15 +271,15 @@ pub fn backfillMissingEth2LDNames(self: *Indexer) !void {
         var reg_timestamp: i64 = zsys.timestamp();
         var reg_block: i64 = first_seen_block;
 
-        // Look up registration event for this name (ETH Controller events have namehash set)
+        // Registration events for this name (ETH Controller events have namehash set):
+        // the first one dates the name, the latest one carries its current owner/expiry.
+        // `data` is parsed here rather than with json_extract, which Postgres lacks.
         event_lookup: {
             var eq = Query.init(self.database,
-                \\SELECT json_extract(data, '$.owner'), json_extract(data, '$.expires'),
-                \\       timestamp, block_number
+                \\SELECT data, timestamp, block_number
                 \\FROM events
-                \\WHERE namehash = ? AND event_type = 'name_registered' AND protocol = 'v1'
-                \\ORDER BY block_number ASC
-                \\LIMIT 1
+                \\WHERE namehash = ? AND event_type = 'NameRegistered' AND protocol = 'v1'
+                \\ORDER BY block_number ASC, log_index ASC
             ) catch {
                 std.log.debug("Failed to query events for owner/expiry, using defaults", .{});
                 break :event_lookup;
@@ -286,15 +287,20 @@ pub fn backfillMissingEth2LDNames(self: *Indexer) !void {
             defer eq.deinit();
             eq.bindText(namehash_hex) catch break :event_lookup;
 
-            if (eq.step() catch null) |_| {
-                if (eq.getTextSlice(0)) |owner_hex| {
-                    owner = Address.fromHex(owner_hex) catch Address.zero;
+            var first = true;
+            while (eq.step() catch false) {
+                if (first) {
+                    reg_timestamp = eq.getInt64(1);
+                    reg_block = eq.getInt64(2);
+                    first = false;
                 }
-                if (eq.getOptionalInt64(1)) |exp| {
-                    expiry = @bitCast(exp);
+                const data = eq.getTextSlice(0) orelse continue;
+                if (json.extractStringField(data, "owner")) |owner_hex| {
+                    owner = Address.fromHex(owner_hex) catch owner;
                 }
-                reg_timestamp = eq.getInt64(2);
-                reg_block = eq.getInt64(3);
+                if (json.extractIntField(data, "expires")) |exp| {
+                    if (exp >= 0) expiry = @intCast(exp);
+                }
             }
         }
 
@@ -374,6 +380,85 @@ pub fn backfillMissingEth2LDNames(self: *Indexer) !void {
     };
 
     std.log.info("Missing .eth 2LD backfill complete: found {d} labels without names, created {d} records", .{ total_found, created_count });
+}
+
+/// Apply the V1→V2 migration carry-over to V2 rows indexed before their V1 source row
+/// existed. When V1 and V2 share a database but V1 syncs later (or lags behind), V2's
+/// LabelRegistered handler finds no V1 row and leaves `v1_label_hash` (and, for LOCKED
+/// migrations of wrapped names, the wrapper fuses/expiry) unset. Mirrors the carry-over
+/// in handleLabelRegistered and the V2 replay; idempotent, since a linked row drops out
+/// of the candidate set. Runs with the reorg cursor disarmed, like the other heals.
+pub fn relinkMigratedV2Names(self: *Indexer) !void {
+    try self.database.namesBarrier();
+
+    var pending: std.ArrayList(Hash) = .empty;
+    defer pending.deinit(self.allocator);
+    {
+        var q = try Query.init(self.database,
+            \\SELECT n.namehash FROM names n
+            \\WHERE n.protocol = 'v2' AND n.migrated = 1 AND n.v1_label_hash IS NULL
+            \\  AND EXISTS (SELECT 1 FROM names v WHERE v.protocol = 'v1' AND v.namehash = n.namehash)
+        );
+        defer q.deinit();
+        while (try q.step()) {
+            const hex = q.getTextSlice(0) orelse continue;
+            try pending.append(self.allocator, Hash.fromHex(hex) catch continue);
+        }
+    }
+    if (pending.items.len == 0) return;
+
+    var relinked: usize = 0;
+    for (pending.items) |namehash| {
+        const kind = migrationKindForV2Name(self, namehash) catch .none;
+        if (kind == .none) continue;
+
+        var v1_row = (self.database.getNameByNamehashAndProtocol(namehash, .v1) catch null) orelse continue;
+        defer v1_row.deinit(self.allocator);
+
+        var label_hash_buf: [66]u8 = undefined;
+        const label_hash_hex = v1_row.label_hash.toHexBuf(&label_hash_buf);
+
+        var uq = if (kind == .locked and v1_row.is_wrapped)
+            try Query.init(self.database,
+                \\UPDATE names SET v1_label_hash = ?, is_wrapped = 1, wrapper_fuses = ?, wrapper_expiry = ?
+                \\WHERE protocol = 'v2' AND namehash = ?
+            )
+        else
+            try Query.init(self.database,
+                \\UPDATE names SET v1_label_hash = ?
+                \\WHERE protocol = 'v2' AND namehash = ?
+            );
+        defer uq.deinit();
+        try uq.bindText(label_hash_hex);
+        if (kind == .locked and v1_row.is_wrapped) {
+            try uq.bindOptionalText(v1_row.wrapper_fuses);
+            try uq.bindOptionalInt64(v1_row.wrapper_expiry);
+        }
+        try uq.bindHashBuf(namehash);
+        try uq.exec();
+        self.database.noteNameWriteByNamehash(namehash);
+        relinked += 1;
+    }
+
+    std.log.info("Relinked {d} of {d} migrated V2 name(s) to their V1 source rows", .{ relinked, pending.items.len });
+}
+
+/// The migration kind recorded on a V2 name's LabelRegistered event: its `sender` is the
+/// migration controller that minted it (the same rule handleLabelRegistered applies live).
+fn migrationKindForV2Name(self: *Indexer, namehash: Hash) !Indexer.MigrationKind {
+    var q = try Query.init(self.database,
+        \\SELECT data FROM events
+        \\WHERE protocol = 'v2' AND namehash = ? AND event_type = 'LabelRegistered'
+        \\ORDER BY block_number DESC, log_index DESC
+        \\LIMIT 1
+    );
+    defer q.deinit();
+    try q.bindHashBuf(namehash);
+    if (!try q.step()) return .none;
+    const data = q.getTextSlice(0) orelse return .none;
+    const sender_hex = json.extractStringField(data, "sender") orelse return .none;
+    const sender = Address.fromHex(sender_hex) catch return .none;
+    return self.getMigrationKind(sender);
 }
 
 /// Backfill unknown subdomain labels from transaction calldata

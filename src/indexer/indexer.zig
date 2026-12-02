@@ -96,6 +96,12 @@ pub const Indexer = struct {
     /// happened — a caught-up restart (gap below SYNC_INDEX_MIN_GAP_BLOCKS)
     /// keeps its indexes and skips the whole cycle.
     sync_indexes_dropped: bool = false,
+    /// Whether this process started with a bulk-sized gap (bulk-mode buffering,
+    /// so the one-shot completion heals have work to do). Usually equal to
+    /// `sync_indexes_dropped`, but a single-protocol indexer sharing its
+    /// database with a live protocol keeps the shared indexes while still
+    /// bulk-syncing.
+    bulk_sync: bool = false,
     rainbow_probe_ns: u64 = 0,
     // Cached V1 token_id → label mappings (populated on miss from DB)
     v1_label_cache: std.StringHashMap([]const u8),
@@ -640,6 +646,7 @@ pub const Indexer = struct {
     pub const backfillPreMigrationNames = backfill_mod.backfillPreMigrationNames;
     pub const backfillUnknownLabels = backfill_mod.backfillUnknownLabels;
     pub const backfillMissingEth2LDNames = backfill_mod.backfillMissingEth2LDNames;
+    pub const relinkMigratedV2Names = backfill_mod.relinkMigratedV2Names;
 
     // Shared utility functions (extracted to utils.zig)
     pub const emitEvent = utils.emitEvent;

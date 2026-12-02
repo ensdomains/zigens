@@ -461,10 +461,18 @@ pub fn setCursor(db: *Database, protocol: models.Protocol, block_number: u64) !v
     try qa.exec();
 }
 
+/// Drop the single-row active context. Called inside a batch transaction just before
+/// it commits, so the row never outlives the transaction that set it: a V1 and a V2
+/// indexer sharing one database each set it per batch, and a committed row would
+/// tag the other process's accounts/unknown_labels/v1_controllers writes with this
+/// protocol and block.
+pub fn clearActive(db: *Database) !void {
+    try db.exec("DELETE FROM reorg_active");
+}
+
 /// Clear the cursor for `protocol` — disables undo capture (used during backfill
 /// and inside rollback so neither self-captures). Also clears the single-row active
-/// context so the accounts triggers stop capturing (sequential v1/v2 processing
-/// means no other protocol is live-capturing concurrently).
+/// context so the accounts triggers stop capturing.
 pub fn clearCursor(db: *Database, protocol: models.Protocol) !void {
     {
         var q = try Query.initCached(db, "DELETE FROM reorg_cursor WHERE protocol = ?");

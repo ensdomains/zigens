@@ -864,7 +864,7 @@ pub fn handleNameBurned(self: *Indexer, protocol: models.Protocol, log: rpc.Log)
     // Delete the burned name using namehash (registry-safe: only deletes the exact name)
     // Cannot use canonical_id because it collides across registries (e.g., tester.eth and tester.calendars.eth)
     if (!namehash.eql(Hash.zero)) {
-        try self.database.deleteNameByNamehash(namehash);
+        try self.database.deleteNameByNamehashScoped(.v2, namehash);
         self.write_buffer.discardPendingName(.v2, namehash);
         std.log.debug("Deleted burned name from database: {s}", .{name_str});
     } else {

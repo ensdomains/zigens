@@ -101,6 +101,24 @@ fn syncGapWantsIndexDrop(self: *Indexer, protocols: []const models.Protocol, cli
     return false;
 }
 
+/// The protocol, other than `protocol`, that already has sync state in this
+/// database — i.e. another indexer process is (or was) serving it from the same
+/// tables. Dropping the shared indexes would stall that protocol's indexer and
+/// API for the whole length of this bulk sync.
+fn liveSiblingProtocol(self: *Indexer, protocol: models.Protocol) ?models.Protocol {
+    const sibling: models.Protocol = switch (protocol) {
+        .v1 => .v2,
+        .v2 => .v1,
+    };
+    const era = switch (sibling) {
+        .v1 => self.v1EraStart(),
+        .v2 => self.config.v2_contracts.v2_deployment_block,
+    };
+    if (era == 0) return null;
+    const synced = self.database.getSyncState(sibling) catch return null;
+    return if (synced != null) sibling else null;
+}
+
 pub fn start(self: *Indexer) !void {
     std.log.info("Indexer starting...", .{});
 
@@ -116,6 +134,7 @@ pub fn start(self: *Indexer) !void {
             std.log.warn("Failed to drop sync indexes (non-fatal): {}", .{err});
         };
         self.sync_indexes_dropped = true;
+        self.bulk_sync = true;
     } else {
         self.database.ensureSyncPathIndexes();
     }
@@ -157,7 +176,7 @@ pub fn start(self: *Indexer) !void {
             // have nothing to repair and are skipped. backfillUnknownLabels
             // stays unconditional: it drains a persistent backlog and is
             // self-limiting (attempts capped, partial-index probe).
-            if (self.sync_indexes_dropped) {
+            if (self.bulk_sync) {
                 // PCC fuse → Domain.expiry mirror (V1 NameWrapper). The
                 // per-event mirror in handleV1NameWrapped/FusesSet/
                 // ExpiryExtended needs to read existing wrapper state, which
@@ -191,6 +210,9 @@ pub fn start(self: *Indexer) !void {
                     std.log.warn("reorg undo-log: failed to clear v2 cursor before heals: {}", .{err});
                 self.invalidateReorgCursor();
             }
+            self.relinkMigratedV2Names() catch |err| {
+                std.log.err("Failed to relink migrated V2 names: {}", .{err});
+            };
             // Init-gap heals over the durable per-target ledger: resolver and
             // subregistry init events (EACRolesChanged role grants) predate the
             // on-chain pointer that made the contract known, so the normal scan
@@ -290,14 +312,22 @@ pub fn startSingleProtocol(self: *Indexer, protocol: models.Protocol) !void {
 
     const client = self.getClient(protocol);
 
-    // Drop non-essential indexes for faster bulk inserts during initial sync
+    // Drop non-essential indexes for faster bulk inserts during initial sync,
+    // unless another protocol is already live in this database: the indexes are
+    // shared, so dropping them would stall its indexer and API until we finish.
     if (!self.initial_sync_complete.load(.acquire) and
         syncGapWantsIndexDrop(self, &.{protocol}, client))
     {
-        self.database.dropSyncIndexes() catch |err| {
-            std.log.warn("Failed to drop sync indexes (non-fatal): {}", .{err});
-        };
-        self.sync_indexes_dropped = true;
+        self.bulk_sync = true;
+        if (liveSiblingProtocol(self, protocol)) |sibling| {
+            std.log.info("{s} is live in this database - keeping shared indexes for the {s} bulk sync", .{ sibling.toString(), protocol.toString() });
+            self.database.ensureSyncPathIndexes();
+        } else {
+            self.database.dropSyncIndexes() catch |err| {
+                std.log.warn("Failed to drop sync indexes (non-fatal): {}", .{err});
+            };
+            self.sync_indexes_dropped = true;
+        }
     } else {
         self.database.ensureSyncPathIndexes();
     }
@@ -322,7 +352,7 @@ pub fn startSingleProtocol(self: *Indexer, protocol: models.Protocol) !void {
                 // The one-shot recomputes and heals below repair what BULK-mode
                 // buffering skipped; a small-gap start processed everything
                 // direct, so the table-wide scans are skipped (see start()).
-                if (self.sync_indexes_dropped) {
+                if (self.bulk_sync) {
                     // PCC fuse → Domain.expiry mirror (V1 NameWrapper, runs only
                     // on V1 protocol since V2 doesn't have NameWrapper). The
                     // per-event mirror in handleV1NameWrapped/FusesSet/
@@ -366,7 +396,7 @@ pub fn startSingleProtocol(self: *Indexer, protocol: models.Protocol) !void {
                 // tables, incl. unknown_labels) do NOT self-capture into the undo-log, per the
                 // backfill-doesn't-capture rule. Keep any new backfill inside this disarmed block.
                 if (protocol == .v1) {
-                    if (self.sync_indexes_dropped) {
+                    if (self.bulk_sync) {
                         std.log.info("Running pre-migration names backfill...", .{});
                         self.backfillPreMigrationNames() catch |err| {
                             std.log.err("Failed to backfill pre-migration names: {}", .{err});
@@ -381,7 +411,7 @@ pub fn startSingleProtocol(self: *Indexer, protocol: models.Protocol) !void {
                         std.log.err("Failed to backfill unknown labels: {}", .{err});
                     };
 
-                    if (self.sync_indexes_dropped) {
+                    if (self.bulk_sync) {
                         // Retroactive recovery: create name records for .eth 2LDs
                         // where the label was resolved but no name record was created
                         std.log.info("Running missing .eth 2LD names backfill...", .{});
@@ -389,6 +419,12 @@ pub fn startSingleProtocol(self: *Indexer, protocol: models.Protocol) !void {
                             std.log.err("Failed to backfill missing .eth 2LD names: {}", .{err});
                         };
                     }
+
+                    // A V2 indexer sharing this database may have indexed migrations
+                    // before their V1 rows existed here.
+                    self.relinkMigratedV2Names() catch |err| {
+                        std.log.err("Failed to relink migrated V2 names: {}", .{err});
+                    };
                 }
             }
         } else |err| {
@@ -651,6 +687,14 @@ pub fn indexProtocol(self: *Indexer, protocol: models.Protocol, client: *rpc.Cli
 
             return err;
         };
+
+        // The active context must not outlive this transaction (see clearActive);
+        // dropping the mirror makes the next batch re-arm it per block.
+        if (self.reorg_cursor_block != -1) {
+            reorg_undo.clearActive(self.database) catch |err|
+                std.log.warn("reorg undo-log: failed to clear active context before commit: {}", .{err});
+            self.invalidateReorgCursor();
+        }
 
         // Commit transaction FIRST, then update sync state
         try self.database.commitTransaction();
