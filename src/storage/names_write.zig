@@ -513,7 +513,7 @@ pub fn updateNameTokenIdByNamehash(db: *Database, namehash: Hash, new_token_id: 
     const token_id_utils = @import("../types/token_id.zig");
     const token_version = token_id_utils.getTokenVersion(new_token_id);
 
-    try reorg_undo.captureWhere(db, "names", "U", "namehash = ?", .{namehash});
+    try reorg_undo.captureWhere(db, "names", "U", "namehash = ? AND protocol = 'v2'", .{namehash});
     var q = try Query.initCached(db, "UPDATE names SET token_id = ?, token_version = ?, updated_at = ? WHERE namehash = ? AND protocol = 'v2'");
     defer q.deinit();
 
@@ -673,12 +673,12 @@ pub fn updateV1WrapperRenewal(db: *Database, namehash: Hash, wrapper_expiry: u64
 /// will simply skip the mirror until the Registry row materializes.
 pub fn updateDomainExpiryIfGreater(db: *Database, namehash: Hash, new_expiry: i64) !void {
     try db.namesBarrier();
-    try reorg_undo.captureWhere(db, "names", "U", "namehash = ?", .{namehash});
+    try reorg_undo.captureWhere(db, "names", "U", "namehash = ? AND protocol = 'v1'", .{namehash});
     const sql = try std.fmt.allocPrint(db.allocator,
         \\UPDATE names
         \\SET expiry = {s}(COALESCE(expiry, 0), ?),
         \\    updated_at = ?
-        \\WHERE namehash = ?
+        \\WHERE namehash = ? AND protocol = 'v1'
     , .{db.dialect().scalar_max}); // MAX (SQLite) / GREATEST (Postgres); args non-null via COALESCE
     defer db.allocator.free(sql);
     var q = try Query.initCached(db, sql);
@@ -712,12 +712,13 @@ pub fn updateDomainExpiryIfGreater(db: *Database, namehash: Hash, new_expiry: i6
 pub fn materializePccDomainExpiry(db: *Database) !u32 {
     try db.namesBarrier();
     const PARENT_CANNOT_CONTROL: i64 = 0x10000;
-    try reorg_undo.captureWhere(db, "names", "U", "is_wrapped = 1 AND wrapper_expiry IS NOT NULL AND wrapper_fuses IS NOT NULL AND wrapper_fuses != '' AND (CAST(wrapper_fuses AS BIGINT) & ?) != 0 AND wrapper_expiry > COALESCE(expiry, 0)", .{PARENT_CANNOT_CONTROL});
+    try reorg_undo.captureWhere(db, "names", "U", "protocol = 'v1' AND is_wrapped = 1 AND wrapper_expiry IS NOT NULL AND wrapper_fuses IS NOT NULL AND wrapper_fuses != '' AND (CAST(wrapper_fuses AS BIGINT) & ?) != 0 AND wrapper_expiry > COALESCE(expiry, 0)", .{PARENT_CANNOT_CONTROL});
     var q = try Query.init(db,
         \\UPDATE names
         \\SET expiry = wrapper_expiry,
         \\    updated_at = ?
-        \\WHERE is_wrapped = 1
+        \\WHERE protocol = 'v1'
+        \\  AND is_wrapped = 1
         \\  AND wrapper_expiry IS NOT NULL
         \\  AND wrapper_fuses IS NOT NULL
         \\  AND wrapper_fuses != ''
@@ -758,10 +759,10 @@ pub fn updateNameLabel(database: *Database, protocol: models.Protocol, namehash:
 /// Update creation date if the new block is earlier (for backfill scenarios)
 pub fn updateNameCreationDateIfEarlier(db: *Database, namehash: Hash, block_number: u64, created_at: i64) !void {
     try db.namesBarrier();
-    try reorg_undo.captureWhere(db, "names", "U", "namehash = ? AND created_block > ?", .{ namehash, block_number });
+    try reorg_undo.captureWhere(db, "names", "U", "namehash = ? AND protocol = 'v1' AND created_block > ?", .{ namehash, block_number });
     var q = try Query.initCached(db,
         \\UPDATE names SET created_block = ?, created_at = ?
-        \\WHERE namehash = ? AND created_block > ?
+        \\WHERE namehash = ? AND protocol = 'v1' AND created_block > ?
     );
     defer q.deinit();
 

@@ -941,3 +941,263 @@ test "near-tip wrapper renewal is undone at its own block, not the last dispatch
     try @import("storage/reorg_undo.zig").replayUndo(&database, .v1, log.block_number - 1);
     try std.testing.expectEqual(@as(?i64, F.STALE_WRAPPER_EXPIRY), try F.wrapperExpiry(&database, nh));
 }
+
+const SharedDbFixture = struct {
+    const db_mod = @import("storage/database.zig");
+    const Indexer = @import("indexer/indexer.zig").Indexer;
+    const Hash = @import("types/hash.zig").Hash;
+    const Address = @import("types/address.zig").Address;
+    const hash_mod = @import("types/hash.zig");
+
+    const LOCKED_CONTROLLER = "0x3cea18620883a69ed349b23328a3b6302598e51a";
+    const OWNER = "0x1111111111111111111111111111111111111111";
+
+    fn indexer(allocator: std.mem.Allocator, io: std.Io, database: *db_mod.Database) !Indexer {
+        var cfg = try @import("config.zig").Config.fromEnv(allocator);
+        cfg.status_port = null;
+        cfg.webhooks_enabled = false;
+        cfg.v1_contracts.locked_migration_controller = try Address.fromHex(LOCKED_CONTROLLER);
+        return Indexer.init(allocator, io, cfg, database, null);
+    }
+
+    fn name(allocator: std.mem.Allocator, protocol: models_mod.Protocol, label: []const u8, block: u64) !models_mod.Name {
+        const full = try std.fmt.allocPrint(allocator, "{s}.eth", .{label});
+        return .{
+            .name = full,
+            .namehash = try hash_mod.namehash(allocator, full),
+            .label = try allocator.dupe(u8, label),
+            .label_hash = try hash_mod.keccak256(allocator, label),
+            .parent_name = try allocator.dupe(u8, "eth"),
+            .parent_namehash = try hash_mod.namehash(allocator, "eth"),
+            .protocol = protocol,
+            .registry = try Address.fromHex("0x0000000000000000000000000000000000000001"),
+            .owner = try Address.fromHex(OWNER),
+            .registrant = try Address.fromHex(OWNER),
+            .resolver = Address.zero,
+            .token_id = 0,
+            .canonical_id = 0,
+            .token_version = 0,
+            .expiry = 0,
+            .registry_locked = false,
+            .migrated = false,
+            .created_block = block,
+            .created_at = @intCast(1_700_000_000 + block),
+            .registered_at = @intCast(1_700_000_000 + block),
+            .updated_block = block,
+            .updated_at = @intCast(1_700_000_000 + block),
+            .is_wrapped = false,
+            .wrapper_fuses = null,
+            .wrapper_expiry = null,
+            .is_v1_name = protocol == .v1,
+            .v1_label_hash = null,
+        };
+    }
+
+    fn event(database: *db_mod.Database, event_type: models_mod.EventType, protocol: models_mod.Protocol, nh: Hash, block: u64, data: []const u8) !void {
+        var tx = Hash.zero;
+        std.mem.writeInt(u64, tx.bytes[24..32], block, .big);
+        try database.insertEvent(.{
+            .event_type = event_type,
+            .protocol = protocol,
+            .block_number = block,
+            .tx_hash = tx,
+            .log_index = 0,
+            .contract_address = Address.zero,
+            .name = null,
+            .namehash = nh,
+            .data = data,
+            .timestamp = @intCast(1_700_000_000 + block),
+        });
+    }
+};
+
+test "relinkMigratedV2Names links a V2 migration indexed before its V1 row, carrying locked fuses" {
+    const F = SharedDbFixture;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    var database = try F.db_mod.Database.init(allocator, ":memory:");
+    defer database.deinit();
+    var idx = F.indexer(allocator, threaded.io(), &database) catch return;
+    defer idx.deinit();
+
+    // V2 indexed the locked migration first: no V1 row existed, so nothing was carried over.
+    var v2 = try F.name(allocator, .v2, "early", 900);
+    v2.migrated = true;
+    try database.insertName(v2);
+    const data = try std.fmt.allocPrint(allocator, "{{\"name\":\"early\",\"tokenId\":1,\"canonicalId\":1,\"owner\":\"{s}\",\"expiry\":0,\"sender\":\"{s}\",\"registry\":\"0x0000000000000000000000000000000000000001\"}}", .{ F.OWNER, F.LOCKED_CONTROLLER });
+    try F.event(&database, .label_registered, .v2, v2.namehash, 900, data);
+
+    // V1 catches up later and lands the wrapped source row.
+    var v1 = try F.name(allocator, .v1, "early", 100);
+    v1.is_wrapped = true;
+    v1.wrapper_fuses = try allocator.dupe(u8, "65537");
+    v1.wrapper_expiry = 4_000_000_000;
+    try database.insertName(v1);
+
+    try idx.relinkMigratedV2Names();
+
+    var got = (try database.getNameByNamehashAndProtocol(v2.namehash, .v2)).?;
+    defer got.deinit(database.allocator);
+    var label_hash_buf: [66]u8 = undefined;
+    try std.testing.expectEqualStrings(v1.label_hash.toHexBuf(&label_hash_buf), got.v1_label_hash.?);
+    try std.testing.expect(got.is_wrapped);
+    try std.testing.expectEqualStrings("65537", got.wrapper_fuses.?);
+    try std.testing.expectEqual(@as(?i64, 4_000_000_000), got.wrapper_expiry);
+
+    // Idempotent: a linked row is no longer a candidate.
+    try idx.relinkMigratedV2Names();
+}
+
+test "relinkMigratedV2Names is not captured into an armed V2 undo-log" {
+    const F = SharedDbFixture;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    var database = try F.db_mod.Database.init(allocator, ":memory:");
+    defer database.deinit();
+    var idx = F.indexer(allocator, threaded.io(), &database) catch return;
+    defer idx.deinit();
+    const reorg_undo = @import("storage/reorg_undo.zig");
+
+    var v2 = try F.name(allocator, .v2, "armed", 900);
+    v2.migrated = true;
+    try database.insertName(v2);
+    const data = try std.fmt.allocPrint(allocator, "{{\"name\":\"armed\",\"tokenId\":1,\"canonicalId\":1,\"owner\":\"{s}\",\"expiry\":0,\"sender\":\"{s}\",\"registry\":\"0x0000000000000000000000000000000000000001\"}}", .{ F.OWNER, F.LOCKED_CONTROLLER });
+    try F.event(&database, .label_registered, .v2, v2.namehash, 900, data);
+    try database.insertName(try F.name(allocator, .v1, "armed", 100));
+
+    // A V2 indexer sharing the database is near the tip: its cursor row is committed.
+    try reorg_undo.setCursor(&database, .v2, 950);
+    try reorg_undo.clearActive(&database);
+
+    try idx.relinkMigratedV2Names();
+
+    const undoRows = struct {
+        fn count(db: *F.db_mod.Database) !i64 {
+            var q = try F.db_mod.Query.init(db, "SELECT COUNT(*) FROM reorg_undo WHERE table_name = 'names'");
+            defer q.deinit();
+            _ = try q.step();
+            return q.getInt64(0);
+        }
+    }.count;
+    try std.testing.expectEqual(@as(i64, 0), try undoRows(&database));
+    var got = (try database.getNameByNamehashAndProtocol(v2.namehash, .v2)).?;
+    defer got.deinit(database.allocator);
+    try std.testing.expect(got.v1_label_hash != null);
+
+    // Suppression ends with the relink's transaction: an ordinary V2 write is captured again.
+    try database.updateNameOwner(.v2, v2.namehash, try F.Address.fromHex("0x00000000000000000000000000000000000000c1"));
+    try std.testing.expectEqual(@as(i64, 1), try undoRows(&database));
+}
+
+test "relinkMigratedV2Names leaves non-migration V2 names alone" {
+    const F = SharedDbFixture;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    var database = try F.db_mod.Database.init(allocator, ":memory:");
+    defer database.deinit();
+    var idx = F.indexer(allocator, threaded.io(), &database) catch return;
+    defer idx.deinit();
+
+    var v2 = try F.name(allocator, .v2, "fresh", 900);
+    v2.migrated = true;
+    try database.insertName(v2);
+    const data = try std.fmt.allocPrint(allocator, "{{\"name\":\"fresh\",\"tokenId\":1,\"canonicalId\":1,\"owner\":\"{s}\",\"expiry\":0,\"sender\":\"{s}\",\"registry\":\"0x0000000000000000000000000000000000000001\"}}", .{ F.OWNER, F.OWNER });
+    try F.event(&database, .label_registered, .v2, v2.namehash, 900, data);
+    try database.insertName(try F.name(allocator, .v1, "fresh", 100));
+
+    try idx.relinkMigratedV2Names();
+
+    var got = (try database.getNameByNamehashAndProtocol(v2.namehash, .v2)).?;
+    defer got.deinit(database.allocator);
+    try std.testing.expect(got.v1_label_hash == null);
+}
+
+test "backfillMissingEth2LDNames takes owner and expiry from the stored NameRegistered events" {
+    const F = SharedDbFixture;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    var database = try F.db_mod.Database.init(allocator, ":memory:");
+    defer database.deinit();
+    var idx = F.indexer(allocator, threaded.io(), &database) catch return;
+    defer idx.deinit();
+
+    const nh = try F.hash_mod.namehash(allocator, "lost.eth");
+    var nh_buf: [66]u8 = undefined;
+    const nh_hex = nh.toHexBuf(&nh_buf);
+    const label_hash = try F.hash_mod.keccak256(allocator, "lost");
+    var lh_buf: [66]u8 = undefined;
+    {
+        var q = try F.db_mod.Query.init(&database, "INSERT INTO v1_labels (token_id, label, namehash, first_seen_block, first_seen_tx, source) VALUES (?, 'lost', ?, 500, '0x00', 'controller')");
+        defer q.deinit();
+        try q.bindText(label_hash.toHexBuf(&lh_buf));
+        try q.bindText(nh_hex);
+        try q.exec();
+    }
+    const new_owner = "0x2222222222222222222222222222222222222222";
+    try F.event(&database, .name_registered, .v1, nh, 500, "{\"id\":\"0x01\",\"name\":\"lost\",\"owner\":\"" ++ F.OWNER ++ "\",\"expires\":1000}");
+    try F.event(&database, .name_registered, .v1, nh, 800, "{\"id\":\"0x01\",\"name\":\"lost\",\"owner\":\"" ++ new_owner ++ "\",\"expires\":3000000000}");
+
+    // A V2 twin must not stop the V1 row from being recovered.
+    try database.insertName(try F.name(allocator, .v2, "lost", 900));
+
+    try idx.backfillMissingEth2LDNames();
+
+    var got = (try database.getNameByNamehashAndProtocol(nh, .v1)).?;
+    defer got.deinit(database.allocator);
+    try std.testing.expect(got.owner.eql(try F.Address.fromHex(new_owner)));
+    try std.testing.expectEqual(@as(u64, 3_000_000_000), got.expiry);
+    try std.testing.expectEqual(@as(u64, 500), got.created_block);
+}
+
+test "buffered owner and resolver updates touch only their own protocol's row of a migrated name" {
+    const F = SharedDbFixture;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    var database = try F.db_mod.Database.init(allocator, ":memory:");
+    defer database.deinit();
+    var idx = F.indexer(allocator, threaded.io(), &database) catch return;
+    defer idx.deinit();
+
+    try database.insertName(try F.name(allocator, .v1, "twin", 100));
+    try database.insertName(try F.name(allocator, .v2, "twin", 900));
+    const nh = try F.hash_mod.namehash(allocator, "twin.eth");
+
+    // Owner/resolver-only updates take the batched flush path.
+    const v1_owner = try F.Address.fromHex("0x00000000000000000000000000000000000000a1");
+    const v1_resolver = try F.Address.fromHex("0x00000000000000000000000000000000000000a2");
+    const v2_owner = try F.Address.fromHex("0x00000000000000000000000000000000000000b1");
+    idx.write_buffer.active = true;
+    try idx.write_buffer.updateNameOwner(.v1, nh, v1_owner);
+    try idx.write_buffer.updateNameResolver(.v1, nh, v1_resolver);
+    idx.write_buffer.active = false;
+    try idx.write_buffer.flush(&database);
+
+    idx.write_buffer.active = true;
+    try idx.write_buffer.updateNameOwner(.v2, nh, v2_owner);
+    idx.write_buffer.active = false;
+    try idx.write_buffer.flush(&database);
+
+    var v1 = (try database.getNameByNamehashAndProtocol(nh, .v1)).?;
+    defer v1.deinit(database.allocator);
+    var v2 = (try database.getNameByNamehashAndProtocol(nh, .v2)).?;
+    defer v2.deinit(database.allocator);
+    try std.testing.expect(v1.owner.eql(v1_owner));
+    try std.testing.expect(v1.resolver.eql(v1_resolver));
+    try std.testing.expect(v2.owner.eql(v2_owner));
+    try std.testing.expect(v2.resolver.isZero());
+}

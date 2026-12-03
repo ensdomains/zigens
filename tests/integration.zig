@@ -1335,6 +1335,63 @@ test "reorg undo-log: accounts seen-flag flip reversed via reorg_active" {
     std.debug.print("✓ accounts seen_v2 flip reversed on v2 reorg (seen_v1 + first_seen intact)\n", .{});
 }
 
+// A V1 and a V2 indexer sharing one database: V2's batch armed the active context and
+// committed, then V1 (bulk-syncing, never armed) observes an account. The commit-time
+// clearActive is what keeps V1's write out of V2's undo-log.
+test "reorg undo-log: a committed batch leaves no active context for another indexer" {
+    var gpa = std.heap.DebugAllocator(.{}){};
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+
+    var database = try testDb(allocator);
+    defer database.deinit();
+
+    const addr = "0x00000000000000000000000000000000000000e3";
+
+    try lib.storage.reorg_undo.setCursor(&database, .v2, 200);
+    try lib.storage.reorg_undo.clearActive(&database);
+
+    try database.upsertAccount(.v1, addr, 210, 1700000210);
+
+    var q = try lib.storage.Query.init(&database, "SELECT COUNT(*) FROM reorg_undo WHERE table_name = 'accounts'");
+    defer q.deinit();
+    try testing.expect(try q.step());
+    try testing.expectEqual(@as(i64, 0), q.getInt64(0));
+}
+
+// suppressCapture covers both capture paths: the triggers (default lane) and the
+// write-path helpers (test-integration-fallback runs this with triggers off).
+test "reorg undo-log: writes inside suppressCapture are not captured, and capture resumes after" {
+    var gpa = std.heap.DebugAllocator(.{}){};
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+
+    var database = try testDb(allocator);
+    defer database.deinit();
+
+    var n = try makeReorgName(allocator, "quiet.eth", .v2, try Address.fromHex("0x00000000000000000000000000000000000000aa"), 100);
+    defer n.deinit(allocator);
+    try database.insertName(n);
+    try lib.storage.reorg_undo.setCursor(&database, .v2, 200);
+
+    try database.beginTransaction();
+    try lib.storage.reorg_undo.suppressCapture(&database);
+    try database.updateNameOwner(.v2, n.namehash, try Address.fromHex("0x00000000000000000000000000000000000000bb"));
+    try lib.storage.reorg_undo.resumeCapture(&database);
+    try database.commitTransaction();
+
+    var q = try lib.storage.Query.init(&database, "SELECT COUNT(*) FROM reorg_undo WHERE table_name = 'names'");
+    defer q.deinit();
+    try testing.expect(try q.step());
+    try testing.expectEqual(@as(i64, 0), q.getInt64(0));
+
+    try database.updateNameOwner(.v2, n.namehash, try Address.fromHex("0x00000000000000000000000000000000000000cc"));
+    var q2 = try lib.storage.Query.init(&database, "SELECT COUNT(*) FROM reorg_undo WHERE table_name = 'names'");
+    defer q2.deinit();
+    try testing.expect(try q2.step());
+    try testing.expectEqual(@as(i64, 1), q2.getInt64(0));
+}
+
 // Regression for the audit's data-loss bug: rollback is PER-protocol and independent,
 // so a v1 rollback must NOT delete an account that only v2 ever saw (v2 is still synced).
 test "reorg undo-log: per-protocol rollback preserves the other protocol's accounts" {
@@ -1902,6 +1959,59 @@ test "reorg undo-log: names delete restores unknown_labels cascade children" {
     var got = (try database.getNameByNamehash(n.namehash)) orelse return error.NameVanished;
     defer got.deinit(allocator);
     try testing.expectEqual(@as(i64, 1), try unknownLabelCount(&database));
+}
+
+test "shared database: V1 writers leave a migrated name's V2 twin untouched" {
+    var gpa = std.heap.DebugAllocator(.{}){};
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+
+    var database = try testDb(allocator);
+    defer database.deinit();
+
+    const owner = try Address.fromHex("0x00000000000000000000000000000000000000aa");
+    const pcc_fuses = "65536";
+
+    var v1 = try makeReorgName(allocator, "twin.eth", .v1, owner, 100);
+    defer v1.deinit(allocator);
+    v1.expiry = 1_000;
+    v1.is_wrapped = true;
+    v1.wrapper_fuses = try allocator.dupe(u8, pcc_fuses);
+    v1.wrapper_expiry = 5_000;
+    try database.insertName(v1);
+
+    // A locked migration carries the V1 wrapper state onto the V2 row.
+    var v2 = try makeReorgName(allocator, "twin.eth", .v2, owner, 300);
+    defer v2.deinit(allocator);
+    v2.expiry = 2_000;
+    v2.migrated = true;
+    v2.is_wrapped = true;
+    v2.wrapper_fuses = try allocator.dupe(u8, pcc_fuses);
+    v2.wrapper_expiry = 5_000;
+    try database.insertName(v2);
+
+    try database.updateDomainExpiryIfGreater(v1.namehash, 9_000);
+    _ = try database.materializePccDomainExpiry();
+    try lib.storage.names.updateNameCreationDateIfEarlier(&database, v1.namehash, 50, 1700000050);
+
+    {
+        var got = (try database.getNameByNamehashAndProtocol(v1.namehash, .v1)).?;
+        defer got.deinit(allocator);
+        try testing.expectEqual(@as(u64, 9_000), got.expiry);
+        try testing.expectEqual(@as(u64, 50), got.created_block);
+    }
+    {
+        var got = (try database.getNameByNamehashAndProtocol(v1.namehash, .v2)).?;
+        defer got.deinit(allocator);
+        try testing.expectEqual(@as(u64, 2_000), got.expiry);
+        try testing.expectEqual(@as(u64, 300), got.created_block);
+    }
+
+    // And the reverse: a V2 burn removes only the V2 row.
+    try database.deleteNameByNamehashScoped(.v2, v1.namehash);
+    try testing.expect((try database.getNameByNamehashAndProtocol(v1.namehash, .v2)) == null);
+    var kept = (try database.getNameByNamehashAndProtocol(v1.namehash, .v1)).?;
+    defer kept.deinit(allocator);
 }
 
 test "reorg undo-log: key-scoped resolver text delete and created_block lowering revert" {

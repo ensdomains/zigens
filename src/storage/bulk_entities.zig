@@ -96,6 +96,7 @@ fn appendKeyMatch(sql: *std.ArrayList(u8), allocator: std.mem.Allocator, table: 
 }
 
 pub const NameAddressUpdate = struct {
+    protocol: models.Protocol,
     namehash: Hash,
     value: Address,
 };
@@ -112,9 +113,10 @@ pub const NameColumn = enum {
     }
 };
 
-/// `UPDATE names SET <column> = ?, updated_at = ? WHERE namehash = ?` for many
-/// rows in one statement per chunk. Callers pass one entry per namehash (the
-/// buffer is keyed by it).
+/// `UPDATE names SET <column> = ?, updated_at = ? WHERE protocol = ? AND namehash = ?`
+/// for many rows in one statement per chunk. Callers pass one entry per
+/// (protocol, namehash), the buffer's key. The protocol matters: a migrated
+/// name has a V1 and a V2 row under the same namehash.
 pub fn updateNameAddressColumnBatch(db: *Database, column: NameColumn, rows: []const NameAddressUpdate) !void {
     if (rows.len == 0) return;
     const now = zsys.timestamp();
@@ -122,7 +124,7 @@ pub fn updateNameAddressColumnBatch(db: *Database, column: NameColumn, rows: []c
     while (start < rows.len) {
         const n = @min(BATCH_ROWS, rows.len - start);
         const chunk = rows[start .. start + n];
-        const sql = try batchedUpdateSql(db.allocator, "names", &.{"namehash"}, &.{column.name()}, "updated_at = ?", n);
+        const sql = try batchedUpdateSql(db.allocator, "names", &.{ "protocol", "namehash" }, &.{column.name()}, "updated_at = ?", n);
         defer db.allocator.free(sql);
         var arena = std.heap.ArenaAllocator.init(db.allocator);
         defer arena.deinit();
@@ -130,6 +132,7 @@ pub fn updateNameAddressColumnBatch(db: *Database, column: NameColumn, rows: []c
         var q = try Query.initCached(db, sql);
         defer q.deinit();
         for (chunk) |r| {
+            try q.bindTextStatic(r.protocol.toString());
             try q.bindTextStatic(r.namehash.toHexBuf(try scratch.create([66]u8)));
             try q.bindTextStatic(r.value.toHexBuf(try scratch.create([42]u8)));
         }

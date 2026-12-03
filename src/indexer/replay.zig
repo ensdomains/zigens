@@ -87,15 +87,16 @@ pub fn replayEventsToRebuildNames(self: *Indexer) !void {
     // self-capture the entire rebuild into reorg_undo at the stale live cursor —
     // DELETE keeps the triggers live (unlike the old DROP). Clear the cursor/active
     // context + undo log first so the triggers no-op and no stale entries survive.
-    try database.exec("DELETE FROM reorg_cursor");
+    // V1's only: a V2 indexer sharing this database keeps its own undo-log.
+    try database.exec("DELETE FROM reorg_cursor WHERE protocol = 'v1'");
     try database.exec("DELETE FROM reorg_active");
-    try database.exec("DELETE FROM reorg_undo");
+    try database.exec("DELETE FROM reorg_undo WHERE protocol = 'v1'");
 
     // Scope the clear to V1: this replay rebuilds only protocol='v1' rows, so a combined
     // database's V2 name records must survive (they are disjoint by the protocol column).
     std.log.info("Clearing V1 names...", .{});
     try database.exec("DELETE FROM names WHERE protocol = 'v1'");
-    try database.exec("DELETE FROM backfill_status");
+    try database.exec("DELETE FROM backfill_status WHERE task = 'pre_migration_names'");
 
     // ── Step 5: Bulk-load v1_labels into the in-memory cache ──
     std.log.info("Loading v1_labels into cache...", .{});
@@ -803,9 +804,9 @@ fn jsonU64(data: []const u8, key: []const u8) ?u64 {
 pub fn replayV2NamesCore(self: *Indexer) !void {
     const database = self.database;
 
-    try database.exec("DELETE FROM reorg_cursor");
+    try database.exec("DELETE FROM reorg_cursor WHERE protocol = 'v2'");
     try database.exec("DELETE FROM reorg_active");
-    try database.exec("DELETE FROM reorg_undo");
+    try database.exec("DELETE FROM reorg_undo WHERE protocol = 'v2'");
     try database.exec("DELETE FROM names WHERE protocol = 'v2'");
 
     try database.beginTransaction();
@@ -886,7 +887,7 @@ fn replayV2Event(self: *Indexer, q: *Query) !void {
         },
         .name_burned => {
             const nh = (try v2Namehash(q)) orelse return;
-            self.database.deleteNameByNamehash(nh) catch {};
+            self.database.deleteNameByNamehashScoped(.v2, nh) catch {};
         },
         .name_registered => {
             // ONLY the orphan-queue shape. A name created from the orphan queue has no
