@@ -387,7 +387,7 @@ pub fn backfillMissingEth2LDNames(self: *Indexer) !void {
 /// LabelRegistered handler finds no V1 row and leaves `v1_label_hash` (and, for LOCKED
 /// migrations of wrapped names, the wrapper fuses/expiry) unset. Mirrors the carry-over
 /// in handleLabelRegistered and the V2 replay; idempotent, since a linked row drops out
-/// of the candidate set. Runs with the reorg cursor disarmed, like the other heals.
+/// of the candidate set. Writes with undo capture suppressed (see below).
 pub fn relinkMigratedV2Names(self: *Indexer) !void {
     try self.database.namesBarrier();
 
@@ -406,6 +406,14 @@ pub fn relinkMigratedV2Names(self: *Indexer) !void {
         }
     }
     if (pending.items.len == 0) return;
+
+    // Not block-owned, so never captured: a V2 indexer sharing the database may
+    // have its cursor armed, and a captured row would be replayed back to its
+    // unlinked state by the next V2 reorg.
+    const reorg_undo = @import("../../storage/reorg_undo.zig");
+    try self.database.beginTransaction();
+    errdefer self.database.rollbackTransaction();
+    try reorg_undo.suppressCapture(self.database);
 
     var relinked: usize = 0;
     for (pending.items) |namehash| {
@@ -440,6 +448,8 @@ pub fn relinkMigratedV2Names(self: *Indexer) !void {
         relinked += 1;
     }
 
+    try reorg_undo.resumeCapture(self.database);
+    try self.database.commitTransaction();
     std.log.info("Relinked {d} of {d} migrated V2 name(s) to their V1 source rows", .{ relinked, pending.items.len });
 }
 

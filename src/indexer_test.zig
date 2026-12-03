@@ -1051,6 +1051,50 @@ test "relinkMigratedV2Names links a V2 migration indexed before its V1 row, carr
     try idx.relinkMigratedV2Names();
 }
 
+test "relinkMigratedV2Names is not captured into an armed V2 undo-log" {
+    const F = SharedDbFixture;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    var database = try F.db_mod.Database.init(allocator, ":memory:");
+    defer database.deinit();
+    var idx = F.indexer(allocator, threaded.io(), &database) catch return;
+    defer idx.deinit();
+    const reorg_undo = @import("storage/reorg_undo.zig");
+
+    var v2 = try F.name(allocator, .v2, "armed", 900);
+    v2.migrated = true;
+    try database.insertName(v2);
+    const data = try std.fmt.allocPrint(allocator, "{{\"name\":\"armed\",\"tokenId\":1,\"canonicalId\":1,\"owner\":\"{s}\",\"expiry\":0,\"sender\":\"{s}\",\"registry\":\"0x0000000000000000000000000000000000000001\"}}", .{ F.OWNER, F.LOCKED_CONTROLLER });
+    try F.event(&database, .label_registered, .v2, v2.namehash, 900, data);
+    try database.insertName(try F.name(allocator, .v1, "armed", 100));
+
+    // A V2 indexer sharing the database is near the tip: its cursor row is committed.
+    try reorg_undo.setCursor(&database, .v2, 950);
+    try reorg_undo.clearActive(&database);
+
+    try idx.relinkMigratedV2Names();
+
+    const undoRows = struct {
+        fn count(db: *F.db_mod.Database) !i64 {
+            var q = try F.db_mod.Query.init(db, "SELECT COUNT(*) FROM reorg_undo WHERE table_name = 'names'");
+            defer q.deinit();
+            _ = try q.step();
+            return q.getInt64(0);
+        }
+    }.count;
+    try std.testing.expectEqual(@as(i64, 0), try undoRows(&database));
+    var got = (try database.getNameByNamehashAndProtocol(v2.namehash, .v2)).?;
+    defer got.deinit(database.allocator);
+    try std.testing.expect(got.v1_label_hash != null);
+
+    // Suppression ends with the relink's transaction: an ordinary V2 write is captured again.
+    try database.updateNameOwner(.v2, v2.namehash, try F.Address.fromHex("0x00000000000000000000000000000000000000c1"));
+    try std.testing.expectEqual(@as(i64, 1), try undoRows(&database));
+}
+
 test "relinkMigratedV2Names leaves non-migration V2 names alone" {
     const F = SharedDbFixture;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

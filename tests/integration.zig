@@ -1359,6 +1359,39 @@ test "reorg undo-log: a committed batch leaves no active context for another ind
     try testing.expectEqual(@as(i64, 0), q.getInt64(0));
 }
 
+// suppressCapture covers both capture paths: the triggers (default lane) and the
+// write-path helpers (test-integration-fallback runs this with triggers off).
+test "reorg undo-log: writes inside suppressCapture are not captured, and capture resumes after" {
+    var gpa = std.heap.DebugAllocator(.{}){};
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+
+    var database = try testDb(allocator);
+    defer database.deinit();
+
+    var n = try makeReorgName(allocator, "quiet.eth", .v2, try Address.fromHex("0x00000000000000000000000000000000000000aa"), 100);
+    defer n.deinit(allocator);
+    try database.insertName(n);
+    try lib.storage.reorg_undo.setCursor(&database, .v2, 200);
+
+    try database.beginTransaction();
+    try lib.storage.reorg_undo.suppressCapture(&database);
+    try database.updateNameOwner(.v2, n.namehash, try Address.fromHex("0x00000000000000000000000000000000000000bb"));
+    try lib.storage.reorg_undo.resumeCapture(&database);
+    try database.commitTransaction();
+
+    var q = try lib.storage.Query.init(&database, "SELECT COUNT(*) FROM reorg_undo WHERE table_name = 'names'");
+    defer q.deinit();
+    try testing.expect(try q.step());
+    try testing.expectEqual(@as(i64, 0), q.getInt64(0));
+
+    try database.updateNameOwner(.v2, n.namehash, try Address.fromHex("0x00000000000000000000000000000000000000cc"));
+    var q2 = try lib.storage.Query.init(&database, "SELECT COUNT(*) FROM reorg_undo WHERE table_name = 'names'");
+    defer q2.deinit();
+    try testing.expect(try q2.step());
+    try testing.expectEqual(@as(i64, 1), q2.getInt64(0));
+}
+
 // Regression for the audit's data-loss bug: rollback is PER-protocol and independent,
 // so a v1 rollback must NOT delete an account that only v2 ever saw (v2 is still synced).
 test "reorg undo-log: per-protocol rollback preserves the other protocol's accounts" {

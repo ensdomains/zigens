@@ -60,6 +60,10 @@ pub const PROTECTED_TABLES = [_][]const u8{
     "reverse_records",
 };
 
+/// One row while a transaction is writing without undo capture (see suppressCapture).
+const SUPPRESS_TABLE_SQL = "CREATE TABLE IF NOT EXISTS reorg_suppress (id INTEGER PRIMARY KEY CHECK (id = 1))";
+const NOT_SUPPRESSED = "NOT EXISTS (SELECT 1 FROM reorg_suppress)";
+
 /// Create the undo-log + cursor tables (idempotent). Called from Database.init.
 pub fn ensureSchema(db: *Database) !void {
     if (db.isPostgres()) {
@@ -89,6 +93,7 @@ pub fn ensureSchema(db: *Database) !void {
             \\  block_number BIGINT NOT NULL
             \\);
         );
+        try db.exec(SUPPRESS_TABLE_SQL);
         return;
     }
     try db.exec(
@@ -120,6 +125,7 @@ pub fn ensureSchema(db: *Database) !void {
         \\  block_number INTEGER NOT NULL
         \\);
     );
+    try db.exec(SUPPRESS_TABLE_SQL);
 }
 
 /// Read a table's column names via the backend's schema introspection. Caller
@@ -222,9 +228,10 @@ fn installReorgActiveTriggers(db: *Database, table: []const u8) !void {
 }
 
 fn createActiveTrigger(db: *Database, allocator: std.mem.Allocator, table: []const u8, suffix: []const u8, event: []const u8, op: []const u8, jobj: []const u8) !void {
+    try dropTrigger(db, allocator, table, suffix);
     const sql = try std.fmt.allocPrint(allocator,
         \\CREATE TRIGGER IF NOT EXISTS "{s}_reorg_undo_{s}" AFTER {s} ON "{s}"
-        \\WHEN EXISTS (SELECT 1 FROM reorg_active WHERE id = 1)
+        \\WHEN EXISTS (SELECT 1 FROM reorg_active WHERE id = 1) AND NOT EXISTS (SELECT 1 FROM reorg_suppress)
         \\BEGIN
         \\  INSERT INTO reorg_undo(protocol, block_number, table_name, op, old_row)
         \\  SELECT protocol, block_number, '{s}', '{s}', {s}
@@ -236,9 +243,10 @@ fn createActiveTrigger(db: *Database, allocator: std.mem.Allocator, table: []con
 }
 
 fn createTrigger(db: *Database, allocator: std.mem.Allocator, table: []const u8, suffix: []const u8, event: []const u8, op: []const u8, jobj: []const u8) !void {
+    try dropTrigger(db, allocator, table, suffix);
     const sql = try std.fmt.allocPrint(allocator,
         \\CREATE TRIGGER IF NOT EXISTS "{s}_reorg_undo_{s}" AFTER {s} ON "{s}"
-        \\WHEN (SELECT block_number FROM reorg_cursor WHERE protocol = OLD.protocol) IS NOT NULL
+        \\WHEN (SELECT block_number FROM reorg_cursor WHERE protocol = OLD.protocol) IS NOT NULL AND NOT EXISTS (SELECT 1 FROM reorg_suppress)
         \\BEGIN
         \\  INSERT INTO reorg_undo(protocol, block_number, table_name, op, old_row)
         \\  VALUES (OLD.protocol,
@@ -246,6 +254,14 @@ fn createTrigger(db: *Database, allocator: std.mem.Allocator, table: []const u8,
         \\          '{s}', '{s}', {s});
         \\END;
     , .{ table, suffix, event, table, table, op, jobj });
+    defer allocator.free(sql);
+    try db.exec(sql);
+}
+
+/// Recreated on every install so an existing database picks up a changed trigger
+/// body (CREATE TRIGGER IF NOT EXISTS alone would keep the old one).
+fn dropTrigger(db: *Database, allocator: std.mem.Allocator, table: []const u8, suffix: []const u8) !void {
+    const sql = try std.fmt.allocPrint(allocator, "DROP TRIGGER IF EXISTS \"{s}_reorg_undo_{s}\"", .{ table, suffix });
     defer allocator.free(sql);
     try db.exec(sql);
 }
@@ -274,6 +290,7 @@ const PG_CAPTURE_PROTOCOL_FN =
     \\DECLARE
     \\  cur_block bigint;
     \\BEGIN
+    \\  IF EXISTS (SELECT 1 FROM reorg_suppress) THEN RETURN NULL; END IF;
     \\  SELECT block_number INTO cur_block FROM reorg_cursor WHERE protocol = OLD.protocol;
     \\  IF cur_block IS NOT NULL THEN
     \\    INSERT INTO reorg_undo (protocol, block_number, table_name, op, old_row)
@@ -291,6 +308,7 @@ const PG_CAPTURE_ACTIVE_FN =
     \\  act_protocol text;
     \\  act_block bigint;
     \\BEGIN
+    \\  IF EXISTS (SELECT 1 FROM reorg_suppress) THEN RETURN NULL; END IF;
     \\  SELECT protocol, block_number INTO act_protocol, act_block FROM reorg_active WHERE id = 1;
     \\  IF FOUND THEN
     \\    INSERT INTO reorg_undo (protocol, block_number, table_name, op, old_row)
@@ -468,6 +486,20 @@ pub fn setCursor(db: *Database, protocol: models.Protocol, block_number: u64) !v
 /// protocol and block.
 pub fn clearActive(db: *Database) !void {
     try db.exec("DELETE FROM reorg_active");
+}
+
+/// Turn undo capture off for the rest of the current transaction, for every protocol.
+/// For a derived write that no block owns — e.g. the V1 indexer relinking V2 rows
+/// while a V2 indexer sharing the database has its own cursor armed: captured at
+/// that cursor's block, a later V2 reorg would replay the rows back to their
+/// unlinked state. MUST run inside a transaction and be paired with resumeCapture
+/// before commit: the row is invisible to other connections only while uncommitted.
+pub fn suppressCapture(db: *Database) !void {
+    try db.exec("INSERT INTO reorg_suppress (id) VALUES (1)");
+}
+
+pub fn resumeCapture(db: *Database) !void {
+    try db.exec("DELETE FROM reorg_suppress");
 }
 
 /// Clear the cursor for `protocol` — disables undo capture (used during backfill
@@ -755,8 +787,8 @@ pub fn captureWhereBinder(db: *Database, table: []const u8, op: []const u8, wher
         \\SELECT t."protocol", (SELECT block_number FROM reorg_cursor WHERE protocol = t."protocol"),
         \\       '{s}', '{s}', {s}
         \\FROM "{s}" t
-        \\WHERE ({s}) AND EXISTS (SELECT 1 FROM reorg_cursor WHERE protocol = t."protocol")
-    , .{ table, op, jobj, table, where });
+        \\WHERE ({s}) AND EXISTS (SELECT 1 FROM reorg_cursor WHERE protocol = t."protocol") AND {s}
+    , .{ table, op, jobj, table, where, NOT_SUPPRESSED });
     defer allocator.free(sql);
     var q = try Query.init(db, sql);
     defer q.deinit();
@@ -798,8 +830,8 @@ pub fn captureActiveWhere(db: *Database, table: []const u8, op: []const u8, wher
         \\       (SELECT block_number FROM reorg_active WHERE id = 1),
         \\       '{s}', '{s}', {s}
         \\FROM "{s}" t
-        \\WHERE ({s}) AND EXISTS (SELECT 1 FROM reorg_active WHERE id = 1)
-    , .{ table, op, jobj, table, where });
+        \\WHERE ({s}) AND EXISTS (SELECT 1 FROM reorg_active WHERE id = 1) AND {s}
+    , .{ table, op, jobj, table, where, NOT_SUPPRESSED });
     defer allocator.free(sql);
     var q = try Query.init(db, sql);
     defer q.deinit();
