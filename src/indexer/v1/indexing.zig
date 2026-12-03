@@ -580,15 +580,6 @@ pub fn dispatchV1Groups(self: *Indexer, protocol: models.Protocol, groups: V1Gro
     var stats: V1GroupStats = .{};
     std.mem.sort(rpc.Log, groups.registry, {}, logChainOrder);
 
-    // Handlers read names back from the database (a subname's parent, a migrated
-    // node's provenance); the barrier lands buffered rows first, so a .eth name
-    // registered earlier in the chunk is visible to its subnames.
-    const arm_barrier = self.write_buffer.active and self.database.names_barrier == null;
-    if (arm_barrier) self.database.names_barrier = .{ .ctx = self, .flush = Indexer.namesBarrierFlush };
-    defer if (arm_barrier) {
-        self.database.names_barrier = null;
-    };
-
     try raw_replay.capture(self, protocol, groups.controller, .controller);
     try raw_replay.capture(self, protocol, groups.base_registrar, .base_registrar);
     try raw_replay.capture(self, protocol, groups.registry, .registry);
