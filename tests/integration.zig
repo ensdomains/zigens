@@ -2014,6 +2014,49 @@ test "shared database: V1 writers leave a migrated name's V2 twin untouched" {
     defer kept.deinit(allocator);
 }
 
+// V2 emits ResolverUpdated before LabelRegistered, so the name row only gets its resolver
+// from the stored event once it exists. The catch-up SQL must run on both backends: its
+// error is swallowed by the handler, so a SQLite-only function left Postgres silently
+// without the resolver.
+test "applyLatestResolverFromEvents sets the resolver from the latest ResolverUpdated event" {
+    var gpa = std.heap.DebugAllocator(.{}){};
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+
+    var database = try testDb(allocator);
+    defer database.deinit();
+
+    var n = try makeReorgName(allocator, "late-resolver.eth", .v2, try Address.fromHex("0x00000000000000000000000000000000000000aa"), 100);
+    defer n.deinit(allocator);
+    try database.insertName(n);
+
+    const resolvers = [_][]const u8{ "0x00000000000000000000000000000000000000b1", "0x00000000000000000000000000000000000000b2" };
+    for (resolvers, 0..) |r, i| {
+        const data = try std.fmt.allocPrint(allocator, "{{\"resolver\":\"{s}\"}}", .{r});
+        defer allocator.free(data);
+        var tx = Hash.zero;
+        tx.bytes[31] = @intCast(i + 1);
+        try database.insertEvent(.{
+            .event_type = .resolver_updated,
+            .protocol = .v2,
+            .block_number = 98 + i,
+            .tx_hash = tx,
+            .log_index = 0,
+            .contract_address = Address.zero,
+            .name = null,
+            .namehash = n.namehash,
+            .data = data,
+            .timestamp = 1700000098,
+        });
+    }
+
+    try database.applyLatestResolverFromEvents(.v2, n.namehash);
+
+    var got = (try database.getNameByNamehashAndProtocol(n.namehash, .v2)).?;
+    defer got.deinit(allocator);
+    try testing.expect(got.resolver.eql(try Address.fromHex(resolvers[1])));
+}
+
 test "reorg undo-log: key-scoped resolver text delete and created_block lowering revert" {
     var gpa = std.heap.DebugAllocator(.{}){};
     defer _ = gpa.deinit();
