@@ -82,8 +82,13 @@ fn isFromLegacyRegistry(self: *const Indexer, log_address: Address) bool {
 /// 2020 registry, that registry is authoritative and the legacy registry's events
 /// for it are ignored. A node with no row yet, or a row only the legacy registry
 /// has written, takes the event.
-pub fn legacyEventSuperseded(self: *Indexer, log_address: Address, node: Hash) !bool {
+pub fn legacyEventSuperseded(self: *Indexer, log_address: Address, node: Hash, block_number: u64) !bool {
     if (!isFromLegacyRegistry(self, log_address)) return false;
+    // Before the migration block nothing has a 2020-registry record yet (on mainnet
+    // its first log is at 9380415, the BaseRegistrar's at 9380410), so the whole
+    // 2017-2020 era skips the lookup: there every registry event is a legacy one.
+    const migration_block = self.config.v1_contracts.v1_migration_block;
+    if (migration_block > 0 and block_number < migration_block) return false;
     if (self.write_buffer.active) {
         if (self.write_buffer.pendingNewName(.v1, node)) |pr| return !pr.is_legacy;
     }
@@ -133,7 +138,7 @@ pub fn handleV1NewOwner(self: *Indexer, protocol: models.Protocol, log: rpc.Log)
         parent_hex, labelhash_hex, subdomain_hex, owner_hex,
     });
 
-    if (try legacyEventSuperseded(self, log.address, subdomain_namehash)) return;
+    if (try legacyEventSuperseded(self, log.address, subdomain_namehash, log.block_number)) return;
     const is_legacy = isFromLegacyRegistry(self, log.address);
 
     // Record the new owner as an Account on first observation. Skip the
@@ -377,7 +382,7 @@ pub fn handleV1RegistryTransfer(self: *Indexer, protocol: models.Protocol, log: 
     var owner_buf: [42]u8 = undefined;
     const owner_hex = owner.toHexBuf(&owner_buf);
 
-    if (try legacyEventSuperseded(self, log.address, node)) return;
+    if (try legacyEventSuperseded(self, log.address, node, log.block_number)) return;
 
     utils.recordAccountObservation(self, protocol, owner, log);
 
@@ -444,7 +449,7 @@ pub fn handleV1NewResolver(self: *Indexer, protocol: models.Protocol, log: rpc.L
 
     std.log.debug("V1 NewResolver: node={s} resolver={s}", .{ node_hex, resolver_hex });
 
-    if (!node.eql(constants.WellKnown.root_namehash) and try legacyEventSuperseded(self, log.address, node)) return;
+    if (!node.eql(constants.WellKnown.root_namehash) and try legacyEventSuperseded(self, log.address, node, log.block_number)) return;
 
     // The subgraph upserts a Domain row here (Registry.ts:229-285), but it has
     // a queryable typed Domain model where an orphan row is at least
@@ -573,7 +578,7 @@ pub fn handleV1NewTTL(self: *Indexer, protocol: models.Protocol, log: rpc.Log) !
 
     std.log.debug("V1 NewTTL: node={s} ttl={d}", .{ node_hex, ttl });
 
-    if (try legacyEventSuperseded(self, log.address, node)) return;
+    if (try legacyEventSuperseded(self, log.address, node, log.block_number)) return;
 
     // Persist TTL on the Name row. No-op if the row doesn't exist yet —
     // V1 NewTTL on an unregistered node has nothing to attach to.
