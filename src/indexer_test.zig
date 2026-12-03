@@ -1468,6 +1468,53 @@ test "buffered owner and resolver updates touch only their own protocol's row of
     try std.testing.expect(v2.resolver.isZero());
 }
 
+test "bulk sync: a subname created in the same chunk as its parent's registration is named under it" {
+    const F = LegacyRegistryFixture;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    var database = try F.db_mod.Database.init(allocator, ":memory:");
+    defer database.deinit();
+    var idx = F.indexer(allocator, threaded.io(), &database) catch return;
+    defer idx.deinit();
+    const indexing = @import("indexer/v1/indexing.zig");
+    const rpc = @import("rpc/client.zig");
+
+    const c = idx.config.v1_contracts;
+    const owner = try F.Address.fromHex("0x1111111111111111111111111111111111111111");
+    const eth = try F.hash_mod.namehash(allocator, "eth");
+    const carol_label = try F.hash_mod.keccak256(allocator, "carol");
+    const carol = try F.hash_mod.namehash(allocator, "carol.eth");
+    var owner_topic = F.Hash.zero;
+    @memcpy(owner_topic.bytes[12..32], &owner.bytes);
+    var expires = [_]u8{0} ** 32;
+    std.mem.writeInt(u256, &expires, 1_900_000_000, .big);
+
+    var base = [_]rpc.Log{
+        syntheticLog(c.base_registrar, try allocator.dupe(F.Hash, &.{ F.abi.EventSignatures.base_registrar_name_registered_hash, carol_label, owner_topic }), try allocator.dupe(u8, &expires), 12_000_000, 1_600_000_000),
+    };
+    var registry = [_]rpc.Log{
+        syntheticLog(c.ens_registry, try allocator.dupe(F.Hash, &.{ F.abi.EventSignatures.new_owner_hash, eth, carol_label }), try F.addressWord(allocator, owner), 12_000_001, 1_600_000_001),
+        syntheticLog(c.ens_registry, try allocator.dupe(F.Hash, &.{ F.abi.EventSignatures.new_owner_hash, carol, try F.hash_mod.keccak256(allocator, "sub") }), try F.addressWord(allocator, owner), 12_000_002, 1_600_000_002),
+    };
+
+    try database.beginTransaction();
+    idx.write_buffer.active = true;
+    _ = try indexing.dispatchV1Groups(&idx, .v1, .{ .controller = &.{}, .base_registrar = &base, .registry = &registry, .name_wrapper = &.{}, .reverse_registrar = &.{} });
+    idx.write_buffer.active = false;
+    try idx.write_buffer.flush(&database);
+    try database.commitTransaction();
+
+    var parent = try F.row(&database, carol);
+    defer parent.deinit(database.allocator);
+    var sub = try F.row(&database, try F.hash_mod.namehash(allocator, "sub.carol.eth"));
+    defer sub.deinit(database.allocator);
+    try std.testing.expectEqualStrings(parent.name.?, sub.parent_name.?);
+    try std.testing.expect(std.mem.endsWith(u8, sub.name.?, parent.name.?));
+}
+
 test "a rainbow-resolved registration is labelled for the transfers and renewals that follow" {
     const F = LegacyRegistryFixture;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
