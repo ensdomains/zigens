@@ -812,8 +812,8 @@ pub const WriteBuffer = struct {
                     !bn.unwrap and bn.fuses_update == null and bn.wrapper_expiry_update == null and
                     bn.wrapper_renewal == null and (bn.owner != null or bn.resolver != null);
                 if (address_only) {
-                    if (bn.owner) |owner| try owner_rows.append(self.allocator, .{ .namehash = namehash, .value = owner });
-                    if (bn.resolver) |resolver| try resolver_rows.append(self.allocator, .{ .namehash = namehash, .value = resolver });
+                    if (bn.owner) |owner| try owner_rows.append(self.allocator, .{ .protocol = key_protocol, .namehash = namehash, .value = owner });
+                    if (bn.resolver) |resolver| try resolver_rows.append(self.allocator, .{ .protocol = key_protocol, .namehash = namehash, .value = resolver });
                     names_updated += 1;
                     continue;
                 }

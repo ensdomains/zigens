@@ -1116,3 +1116,44 @@ test "backfillMissingEth2LDNames takes owner and expiry from the stored NameRegi
     try std.testing.expectEqual(@as(u64, 3_000_000_000), got.expiry);
     try std.testing.expectEqual(@as(u64, 500), got.created_block);
 }
+
+test "buffered owner and resolver updates touch only their own protocol's row of a migrated name" {
+    const F = SharedDbFixture;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    var database = try F.db_mod.Database.init(allocator, ":memory:");
+    defer database.deinit();
+    var idx = F.indexer(allocator, threaded.io(), &database) catch return;
+    defer idx.deinit();
+
+    try database.insertName(try F.name(allocator, .v1, "twin", 100));
+    try database.insertName(try F.name(allocator, .v2, "twin", 900));
+    const nh = try F.hash_mod.namehash(allocator, "twin.eth");
+
+    // Owner/resolver-only updates take the batched flush path.
+    const v1_owner = try F.Address.fromHex("0x00000000000000000000000000000000000000a1");
+    const v1_resolver = try F.Address.fromHex("0x00000000000000000000000000000000000000a2");
+    const v2_owner = try F.Address.fromHex("0x00000000000000000000000000000000000000b1");
+    idx.write_buffer.active = true;
+    try idx.write_buffer.updateNameOwner(.v1, nh, v1_owner);
+    try idx.write_buffer.updateNameResolver(.v1, nh, v1_resolver);
+    idx.write_buffer.active = false;
+    try idx.write_buffer.flush(&database);
+
+    idx.write_buffer.active = true;
+    try idx.write_buffer.updateNameOwner(.v2, nh, v2_owner);
+    idx.write_buffer.active = false;
+    try idx.write_buffer.flush(&database);
+
+    var v1 = (try database.getNameByNamehashAndProtocol(nh, .v1)).?;
+    defer v1.deinit(database.allocator);
+    var v2 = (try database.getNameByNamehashAndProtocol(nh, .v2)).?;
+    defer v2.deinit(database.allocator);
+    try std.testing.expect(v1.owner.eql(v1_owner));
+    try std.testing.expect(v1.resolver.eql(v1_resolver));
+    try std.testing.expect(v2.owner.eql(v2_owner));
+    try std.testing.expect(v2.resolver.isZero());
+}
