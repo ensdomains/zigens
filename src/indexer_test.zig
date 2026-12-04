@@ -1201,3 +1201,37 @@ test "buffered owner and resolver updates touch only their own protocol's row of
     try std.testing.expect(v2.owner.eql(v2_owner));
     try std.testing.expect(v2.resolver.isZero());
 }
+
+test "relinkMigratedV2Names links an unlocked migration without carrying wrapper state" {
+    const F = SharedDbFixture;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    var database = try F.db_mod.Database.init(allocator, ":memory:");
+    defer database.deinit();
+    var idx = F.indexer(allocator, threaded.io(), &database) catch return;
+    defer idx.deinit();
+    const unlocked = "0xab821ca676cf2e0790fa273526a165cfa86aeb64";
+    idx.config.v1_contracts.unlocked_migration_controller = try F.Address.fromHex(unlocked);
+
+    var v2 = try F.name(allocator, .v2, "loose", 900);
+    v2.migrated = true;
+    try database.insertName(v2);
+    const data = try std.fmt.allocPrint(allocator, "{{\"name\":\"loose\",\"tokenId\":1,\"canonicalId\":1,\"owner\":\"{s}\",\"expiry\":0,\"sender\":\"{s}\",\"registry\":\"0x0000000000000000000000000000000000000001\"}}", .{ F.OWNER, unlocked });
+    try F.event(&database, .label_registered, .v2, v2.namehash, 900, data);
+    var v1 = try F.name(allocator, .v1, "loose", 100);
+    v1.is_wrapped = true;
+    v1.wrapper_fuses = try allocator.dupe(u8, "65537");
+    v1.wrapper_expiry = 4_000_000_000;
+    try database.insertName(v1);
+
+    try idx.relinkMigratedV2Names();
+
+    var got = (try database.getNameByNamehashAndProtocol(v2.namehash, .v2)).?;
+    defer got.deinit(database.allocator);
+    try std.testing.expect(got.v1_label_hash != null);
+    try std.testing.expect(!got.is_wrapped);
+    try std.testing.expect(got.wrapper_fuses == null);
+}
