@@ -994,10 +994,16 @@ fn writeBaseRegistrarRegistration(self: *Indexer, protocol: models.Protocol, log
     // rainbow table like the subgraph's registrar handler. The 2020 migration
     // re-registered every .eth 2LD with no controller event, and the upsert below
     // would otherwise replace a label the legacy registry row already resolved.
+    var label_from_rainbow = false;
     const maybe_label = (try self.getCachedV1Label(token_id_hex)) orelse blk: {
         var token_hash: Hash = undefined;
         std.mem.writeInt(u256, &token_hash.bytes, token_id, .big);
-        break :blk self.resolveLabel(token_hash);
+        const resolved = self.resolveLabel(token_hash) orelse break :blk null;
+        // getCachedV1Label left a miss sentinel for this token; replace it, or the
+        // transfers and renewals that follow would still find no label.
+        try self.putCachedV1Label(token_id_hex, resolved);
+        label_from_rainbow = true;
+        break :blk self.v1_label_cache.get(token_id_hex);
     };
 
     if (maybe_label) |label| {
@@ -1016,6 +1022,14 @@ fn writeBaseRegistrarRegistration(self: *Indexer, protocol: models.Protocol, log
 
         // Compute parent namehash ("eth")
         const eth_node = self.root_node;
+
+        // Persisted like a controller-learned label, so a restart (or a --backfill,
+        // which keeps v1_labels) does not have to probe the rainbow table again.
+        if (label_from_rainbow) {
+            var tx_buf: [66]u8 = undefined;
+            v1_names.storeTokenIdLabel(self.allocator, self.database, token_id_hex, label, namehash, log.block_number, log.transaction_hash.toHexBuf(&tx_buf), "rainbow_table") catch |err|
+                std.log.debug("storing rainbow label for {s} failed: {}", .{ token_id_hex, err });
+        }
 
         std.log.debug("V1 BaseRegistrar NameRegistered: {s} (id={s}) owner={s} expires={d}", .{
             full_name,

@@ -1325,3 +1325,47 @@ test "buffered owner and resolver updates touch only their own protocol's row of
     try std.testing.expect(v2.owner.eql(v2_owner));
     try std.testing.expect(v2.resolver.isZero());
 }
+
+test "a rainbow-resolved registration is labelled for the transfers and renewals that follow" {
+    const F = LegacyRegistryFixture;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    var database = try F.db_mod.Database.init(allocator, ":memory:");
+    defer database.deinit();
+    var idx = F.indexer(allocator, threaded.io(), &database) catch return;
+    defer idx.deinit();
+
+    // No controller event and no v1_labels row: only the rainbow table knows the label.
+    const label_hash = try F.hash_mod.keccak256(allocator, "dave");
+    try idx.rainbow_cache.put(label_hash.bytes, try idx.allocator.dupe(u8, "dave"));
+
+    const c = idx.config.v1_contracts;
+    const first = try F.Address.fromHex("0x1111111111111111111111111111111111111111");
+    const second = try F.Address.fromHex("0x2222222222222222222222222222222222222222");
+    var first_topic = F.Hash.zero;
+    @memcpy(first_topic.bytes[12..32], &first.bytes);
+    var second_topic = F.Hash.zero;
+    @memcpy(second_topic.bytes[12..32], &second.bytes);
+    var expires = [_]u8{0} ** 32;
+    std.mem.writeInt(u256, &expires, 1_900_000_000, .big);
+
+    try F.Indexer.handleV1BaseRegistrarNameRegistered(&idx, .v1, syntheticLog(c.base_registrar, try allocator.dupe(F.Hash, &.{ F.abi.EventSignatures.base_registrar_name_registered_hash, label_hash, first_topic }), try allocator.dupe(u8, &expires), 9_400_000, 1_580_000_000));
+    try F.Indexer.handleV1ERC721Transfer(&idx, .v1, syntheticLog(c.base_registrar, try allocator.dupe(F.Hash, &.{ F.abi.EventSignatures.erc721_transfer_hash, first_topic, second_topic, label_hash }), try allocator.alloc(u8, 0), 9_400_001, 1_580_000_001));
+
+    var row = try F.row(&database, try F.hash_mod.namehash(allocator, "dave.eth"));
+    defer row.deinit(database.allocator);
+    try std.testing.expect(row.owner.eql(second));
+
+    // Persisted, so a restart finds it without the rainbow table.
+    var token_buf: [66]u8 = undefined;
+    const token_hex = label_hash.toHexBuf(&token_buf);
+    var q = try F.db_mod.Query.init(&database, "SELECT label, source FROM v1_labels WHERE token_id = ?");
+    defer q.deinit();
+    try q.bindText(token_hex);
+    try std.testing.expect(try q.step());
+    try std.testing.expectEqualStrings("dave", q.getTextSlice(0).?);
+    try std.testing.expectEqualStrings("rainbow_table", q.getTextSlice(1).?);
+}
