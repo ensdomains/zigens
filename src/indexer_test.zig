@@ -1515,6 +1515,40 @@ test "bulk sync: a subname created in the same chunk as its parent's registratio
     try std.testing.expect(std.mem.endsWith(u8, sub.name.?, parent.name.?));
 }
 
+test "V1 --backfill refuses when V1 events extend past the last stored raw log" {
+    const F = LegacyRegistryFixture;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    var database = try F.db_mod.Database.init(allocator, ":memory:");
+    defer database.deinit();
+    var idx = F.indexer(allocator, threaded.io(), &database) catch return;
+    defer idx.deinit();
+    idx.config.raw_log_cache = true;
+    const indexing = @import("indexer/v1/indexing.zig");
+    const rpc = @import("rpc/client.zig");
+
+    // Captured through block 4_000_000.
+    const eth = try F.hash_mod.namehash(allocator, "eth");
+    var captured = [_]rpc.Log{
+        syntheticLog(idx.config.v1_contracts.old_ens_registry, try allocator.dupe(F.Hash, &.{ F.abi.EventSignatures.new_owner_hash, eth, try F.hash_mod.keccak256(allocator, "early") }), try F.addressWord(allocator, try F.Address.fromHex("0x1111111111111111111111111111111111111111")), 4_000_000, 1_500_000_000),
+    };
+    try database.beginTransaction();
+    _ = try indexing.dispatchV1Groups(&idx, .v1, .{ .controller = &.{}, .base_registrar = &.{}, .registry = &captured, .name_wrapper = &.{}, .reverse_registrar = &.{} });
+    try database.commitTransaction();
+
+    // Then a range ingested without capture (what --cdp-backfill used to leave behind).
+    idx.config.raw_log_cache = false;
+    try F.newOwner(&idx, allocator, idx.config.v1_contracts.old_ens_registry, eth, "late", try F.Address.fromHex("0x1111111111111111111111111111111111111111"), 4_500_000);
+    idx.config.raw_log_cache = true;
+
+    try std.testing.expectError(error.RawLogCacheIncomplete, idx.replayEventsToRebuildNames());
+    var late = try F.row(&database, try F.hash_mod.namehash(allocator, "late.eth"));
+    defer late.deinit(database.allocator);
+}
+
 test "a rainbow-resolved registration is labelled for the transfers and renewals that follow" {
     const F = LegacyRegistryFixture;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
