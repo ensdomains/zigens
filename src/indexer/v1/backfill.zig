@@ -386,90 +386,64 @@ pub fn backfillMissingEth2LDNames(self: *Indexer) !void {
 /// existed. When V1 and V2 share a database but V1 syncs later (or lags behind), V2's
 /// LabelRegistered handler finds no V1 row and leaves `v1_label_hash` (and, for LOCKED
 /// migrations of wrapped names, the wrapper fuses/expiry) unset. Mirrors the carry-over
-/// in handleLabelRegistered and the V2 replay; idempotent, since a linked row drops out
-/// of the candidate set. Writes with undo capture suppressed (see below).
+/// in handleLabelRegistered and the V2 replay: the migration kind is the `sender` of the
+/// name's latest LabelRegistered event. One statement for every candidate; idempotent,
+/// since a linked row drops out of the candidate set.
 pub fn relinkMigratedV2Names(self: *Indexer) !void {
-    try self.database.namesBarrier();
-
-    var pending: std.ArrayList(Hash) = .empty;
-    defer pending.deinit(self.allocator);
-    {
-        var q = try Query.init(self.database,
-            \\SELECT n.namehash FROM names n
-            \\WHERE n.protocol = 'v2' AND n.migrated = 1 AND n.v1_label_hash IS NULL
-            \\  AND EXISTS (SELECT 1 FROM names v WHERE v.protocol = 'v1' AND v.namehash = n.namehash)
-        );
-        defer q.deinit();
-        while (try q.step()) {
-            const hex = q.getTextSlice(0) orelse continue;
-            try pending.append(self.allocator, Hash.fromHex(hex) catch continue);
-        }
-    }
-    if (pending.items.len == 0) return;
+    const database = self.database;
+    try database.namesBarrier();
 
     // Not block-owned, so never captured: a V2 indexer sharing the database may
     // have its cursor armed, and a captured row would be replayed back to its
     // unlinked state by the next V2 reorg.
     const reorg_undo = @import("../../storage/reorg_undo.zig");
-    try self.database.beginTransaction();
-    errdefer self.database.rollbackTransaction();
-    try reorg_undo.suppressCapture(self.database);
+    try database.beginTransaction();
+    errdefer database.rollbackTransaction();
+    try reorg_undo.suppressCapture(database);
 
-    var relinked: usize = 0;
-    for (pending.items) |namehash| {
-        const kind = migrationKindForV2Name(self, namehash) catch .none;
-        if (kind == .none) continue;
-
-        var v1_row = (self.database.getNameByNamehashAndProtocol(namehash, .v1) catch null) orelse continue;
-        defer v1_row.deinit(self.allocator);
-
-        var label_hash_buf: [66]u8 = undefined;
-        const label_hash_hex = v1_row.label_hash.toHexBuf(&label_hash_buf);
-
-        var uq = if (kind == .locked and v1_row.is_wrapped)
-            try Query.init(self.database,
-                \\UPDATE names SET v1_label_hash = ?, is_wrapped = 1, wrapper_fuses = ?, wrapper_expiry = ?
-                \\WHERE protocol = 'v2' AND namehash = ?
-            )
-        else
-            try Query.init(self.database,
-                \\UPDATE names SET v1_label_hash = ?
-                \\WHERE protocol = 'v2' AND namehash = ?
-            );
-        defer uq.deinit();
-        try uq.bindText(label_hash_hex);
-        if (kind == .locked and v1_row.is_wrapped) {
-            try uq.bindOptionalText(v1_row.wrapper_fuses);
-            try uq.bindOptionalInt64(v1_row.wrapper_expiry);
-        }
-        try uq.bindHashBuf(namehash);
-        try uq.exec();
-        self.database.noteNameWriteByNamehash(namehash);
-        relinked += 1;
-    }
-
-    try reorg_undo.resumeCapture(self.database);
-    try self.database.commitTransaction();
-    std.log.info("Relinked {d} of {d} migrated V2 name(s) to their V1 source rows", .{ relinked, pending.items.len });
-}
-
-/// The migration kind recorded on a V2 name's LabelRegistered event: its `sender` is the
-/// migration controller that minted it (the same rule handleLabelRegistered applies live).
-fn migrationKindForV2Name(self: *Indexer, namehash: Hash) !Indexer.MigrationKind {
-    var q = try Query.init(self.database,
-        \\SELECT data FROM events
-        \\WHERE protocol = 'v2' AND namehash = ? AND event_type = 'LabelRegistered'
-        \\ORDER BY block_number DESC, log_index DESC
-        \\LIMIT 1
-    );
+    var q = try Query.init(database, if (database.isPostgres()) RELINK_PG else RELINK_SQLITE);
     defer q.deinit();
-    try q.bindHashBuf(namehash);
-    if (!try q.step()) return .none;
-    const data = q.getTextSlice(0) orelse return .none;
-    const sender_hex = json.extractStringField(data, "sender") orelse return .none;
-    const sender = Address.fromHex(sender_hex) catch return .none;
-    return self.getMigrationKind(sender);
+    const c = self.config.v1_contracts;
+    for (0..4) |_| try bindController(&q, c.locked_migration_controller);
+    try bindController(&q, c.unlocked_migration_controller);
+    try q.exec();
+    const relinked = q.changes();
+    database.noteNamesBulkWrite();
+
+    try reorg_undo.resumeCapture(database);
+    try database.commitTransaction();
+    if (relinked > 0) std.log.info("Relinked {d} migrated V2 name(s) to their V1 source rows", .{relinked});
 }
+
+/// A disabled (zero) controller binds NULL so it matches no sender, like
+/// getMigrationKind's isActiveContract guard.
+fn bindController(q: *Query, controller: Address) !void {
+    if (controller.isZero()) return q.bindNull();
+    var buf: [42]u8 = undefined;
+    try q.bindText(controller.toHexBuf(&buf));
+}
+
+fn RelinkSql(comptime sender_expr: []const u8) type {
+    return struct {
+        const locked_wrapped = "c.sender = LOWER(?) AND v.is_wrapped = 1";
+        const sql =
+            "WITH c AS (SELECT n.namehash AS namehash, LOWER((SELECT " ++ sender_expr ++
+            " FROM events e WHERE e.protocol = 'v2' AND e.namehash = n.namehash AND e.event_type = 'LabelRegistered'" ++
+            " ORDER BY e.block_number DESC, e.log_index DESC LIMIT 1)) AS sender" ++
+            " FROM names n WHERE n.protocol = 'v2' AND n.migrated = 1 AND n.v1_label_hash IS NULL)" ++
+            " UPDATE names SET v1_label_hash = v.label_hash," ++
+            " is_wrapped = CASE WHEN " ++ locked_wrapped ++ " THEN 1 ELSE names.is_wrapped END," ++
+            " wrapper_fuses = CASE WHEN " ++ locked_wrapped ++ " THEN v.wrapper_fuses ELSE names.wrapper_fuses END," ++
+            " wrapper_expiry = CASE WHEN " ++ locked_wrapped ++ " THEN v.wrapper_expiry ELSE names.wrapper_expiry END" ++
+            " FROM c JOIN names v ON v.protocol = 'v1' AND v.namehash = c.namehash" ++
+            " WHERE names.protocol = 'v2' AND names.namehash = c.namehash" ++
+            " AND (c.sender = LOWER(?) OR c.sender = LOWER(?))";
+    };
+}
+
+// `json_extract` is SQLite-only; the Postgres form matches dialect.jsonExtract.
+const RELINK_SQLITE = RelinkSql("json_extract(e.data, '$.sender')").sql;
+const RELINK_PG = RelinkSql("(e.data::jsonb ->> 'sender')").sql;
 
 /// Backfill unknown subdomain labels from transaction calldata
 /// This runs after initial sync completes to resolve labels that weren't in events
