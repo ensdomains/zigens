@@ -147,7 +147,7 @@ pub const CoinAddress = struct {
 ///   - **Idempotent on retry**: `WHERE … resolver IS NULL OR resolver = 0x0…0`
 ///     prevents overwriting an already-set value. Safe if `LabelRegistered`
 ///     ever runs twice for the same name.
-///   - **No NULL writes**: `EXISTS` plus `json_extract … IS NOT NULL` ensure
+///   - **No NULL writes**: `EXISTS` plus `resolver IS NOT NULL` in the event data ensure
 ///     the SET subquery only fires when there's at least one event with a
 ///     well-formed `resolver` field. Without this, malformed event data could
 ///     blank out a row.
@@ -157,33 +157,26 @@ pub const CoinAddress = struct {
 /// Relies on `updatePlaceholderEventsByName` having patched the event rows'
 /// `namehash` column before this is called (which `handleLabelRegistered`
 /// does in the line just above the call site).
+fn LatestResolverSql(comptime resolver_expr: []const u8) type {
+    return struct {
+        const has_resolver_event = "EXISTS (SELECT 1 FROM events WHERE event_type = 'ResolverUpdated' AND protocol = ? AND namehash = ? AND " ++ resolver_expr ++ " IS NOT NULL)";
+        const capture_where = "protocol = ? AND namehash = ? AND (resolver IS NULL OR resolver = '0x0000000000000000000000000000000000000000') AND " ++ has_resolver_event;
+        const update = "UPDATE names SET resolver = (SELECT " ++ resolver_expr ++
+            " FROM events WHERE event_type = 'ResolverUpdated' AND protocol = ? AND namehash = ? AND " ++ resolver_expr ++
+            " IS NOT NULL ORDER BY block_number DESC, log_index DESC LIMIT 1), updated_at = ? WHERE " ++ capture_where;
+    };
+}
+
+// `json_extract` is SQLite-only; the Postgres form matches dialect.jsonExtract.
+const LATEST_RESOLVER_SQLITE = LatestResolverSql("json_extract(data, '$.resolver')");
+const LATEST_RESOLVER_PG = LatestResolverSql("(data::jsonb ->> 'resolver')");
+
 pub fn applyLatestResolverFromEvents(db: *Database, protocol: models.Protocol, namehash: Hash) !void {
     try db.namesBarrier();
-    try reorg_undo.captureWhere(db, "names", "U", "protocol = ? AND namehash = ? AND (resolver IS NULL OR resolver = '0x0000000000000000000000000000000000000000') AND EXISTS (SELECT 1 FROM events WHERE event_type = 'ResolverUpdated' AND protocol = ? AND namehash = ? AND json_extract(data, '$.resolver') IS NOT NULL)", .{ protocol, namehash, protocol, namehash });
-    var q = try Query.initCached(db,
-        \\UPDATE names
-        \\SET resolver = (
-        \\    SELECT json_extract(data, '$.resolver')
-        \\    FROM events
-        \\    WHERE event_type = 'ResolverUpdated'
-        \\      AND protocol = ?
-        \\      AND namehash = ?
-        \\      AND json_extract(data, '$.resolver') IS NOT NULL
-        \\    ORDER BY block_number DESC, log_index DESC
-        \\    LIMIT 1
-        \\),
-        \\    updated_at = ?
-        \\WHERE protocol = ?
-        \\  AND namehash = ?
-        \\  AND (resolver IS NULL OR resolver = '0x0000000000000000000000000000000000000000')
-        \\  AND EXISTS (
-        \\    SELECT 1 FROM events
-        \\    WHERE event_type = 'ResolverUpdated'
-        \\      AND protocol = ?
-        \\      AND namehash = ?
-        \\      AND json_extract(data, '$.resolver') IS NOT NULL
-        \\  )
-    );
+    const pg = db.isPostgres();
+    const capture_where = if (pg) LATEST_RESOLVER_PG.capture_where else LATEST_RESOLVER_SQLITE.capture_where;
+    try reorg_undo.captureWhere(db, "names", "U", capture_where, .{ protocol, namehash, protocol, namehash });
+    var q = try Query.initCached(db, if (pg) LATEST_RESOLVER_PG.update else LATEST_RESOLVER_SQLITE.update);
     defer q.deinit();
     try q.bindTextStatic(protocol.toString());
     try q.bindHashBuf(namehash);
