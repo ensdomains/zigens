@@ -30,6 +30,7 @@ const event_config = @import("event_config.zig");
 const indexer_mod = @import("indexer.zig");
 const Indexer = indexer_mod.Indexer;
 const reorg_undo = @import("../storage/reorg_undo.zig");
+const raw_replay = @import("v1/raw_replay.zig");
 const Ed25519 = std.crypto.sign.Ed25519;
 
 pub const CDP_HOST = "api.cdp.coinbase.com";
@@ -589,6 +590,45 @@ test "mapRow reconstructs an rpc.Log from a real WithRecord row" {
     try testing.expectEqual(@as(u256, 1815851638), vals[0].uint256);
 }
 
+test "dispatchLog captures V1 logs into raw_logs, so a V1 --backfill can rebuild a CDP range" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var cfg = @import("../config.zig").Config.fromEnv(allocator) catch return;
+    cfg.status_port = null;
+    cfg.webhooks_enabled = false;
+    cfg.raw_log_cache = true;
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    const db_mod = @import("../storage/database.zig");
+    var database = try db_mod.Database.init(allocator, ":memory:");
+    defer database.deinit();
+    var idx = try Indexer.init(allocator, threaded.io(), cfg, &database, null);
+    defer idx.deinit();
+
+    var topics = [_]Hash{ ES.new_owner_hash, Hash.zero, Hash{ .bytes = [_]u8{0x11} ** 32 } };
+    var data = [_]u8{0} ** 32;
+    const log: rpc.Log = .{
+        .address = cfg.v1_contracts.ens_registry,
+        .topics = &topics,
+        .data = &data,
+        .block_number = 500,
+        .transaction_hash = Hash.zero,
+        .transaction_index = 0,
+        .log_index = 3,
+        .removed = false,
+        .block_timestamp = 1_700_000_000,
+        .block_hash = null,
+    };
+    try std.testing.expect(try dispatchLog(&idx, log));
+
+    var q = try db_mod.Query.init(&database, "SELECT source, log_index FROM raw_logs WHERE protocol = 'v1'");
+    defer q.deinit();
+    try std.testing.expect(try q.step());
+    try std.testing.expectEqualStrings("registry", q.getTextSlice(0).?);
+    try std.testing.expectEqual(@as(i64, 3), q.getInt64(1));
+}
+
 // ============================================================================
 // Backfill driver
 // ============================================================================
@@ -651,12 +691,15 @@ fn setupProxyFromEnv(client: *std.http.Client, allocator: std.mem.Allocator) voi
     client.https_proxy = proxy;
 }
 
+/// Every V1 log is captured into raw_logs like the RPC path's, so a V1 --backfill
+/// can rebuild a CDP-ingested range too.
 fn dispatchLog(idx: *Indexer, log: rpc.Log) !bool {
     const cfg = idx.config.v1_contracts;
     const t0 = log.topics[0];
     if (log.address.eql(cfg.ens_registry)) {
         inline for (event_config.V1_REGISTRY_EVENTS) |ec| {
             if (t0.eql(ec.event_hash)) {
+                try raw_replay.capture(idx, .v1, &.{log}, .registry);
                 try ec.handler(idx, .v1, log);
                 return true;
             }
@@ -664,6 +707,7 @@ fn dispatchLog(idx: *Indexer, log: rpc.Log) !bool {
     } else if (log.address.eql(cfg.base_registrar)) {
         inline for (event_config.V1_BASE_REGISTRAR_EVENTS) |ec| {
             if (t0.eql(ec.event_hash)) {
+                try raw_replay.capture(idx, .v1, &.{log}, .base_registrar);
                 try ec.handler(idx, .v1, log);
                 return true;
             }
@@ -681,12 +725,14 @@ fn dispatchLog(idx: *Indexer, log: rpc.Log) !bool {
         // so try the controller table first, then the resolver table.
         inline for (event_config.V1_ETH_CONTROLLER_EVENTS) |ec| {
             if (t0.eql(ec.event_hash)) {
+                try raw_replay.capture(idx, .v1, &.{log}, .controller);
                 try ec.handler(idx, .v1, log);
                 return true;
             }
         }
         inline for (event_config.RESOLVER_EVENTS) |ec| {
             if (t0.eql(ec.event_hash)) {
+                try raw_replay.capture(idx, .v1, &.{log}, .resolver);
                 try ec.handler(idx, .v1, log.address, log);
                 return true;
             }

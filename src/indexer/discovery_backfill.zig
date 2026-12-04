@@ -27,6 +27,7 @@ const Hash = @import("../types/hash.zig").Hash;
 const Address = @import("../types/address.zig").Address;
 const Indexer = @import("indexer.zig").Indexer;
 const utils = @import("utils.zig");
+const raw_replay = @import("v1/raw_replay.zig");
 
 pub const RESOLVER_HEAL_TASK = "resolver_init_gaps";
 pub const SUBREGISTRY_HEAL_TASK = "subregistry_init_gaps";
@@ -663,6 +664,10 @@ fn sweepGroup(self: *Indexer, protocol: models.Protocol, client: *rpc.Client, ki
 
 fn dispatch(self: *Indexer, protocol: models.Protocol, kind: Kind, logs: []const rpc.Log) usize {
     var processed: usize = 0;
+    if (kind == .resolver) {
+        raw_replay.capture(self, protocol, logs, .resolver) catch |err|
+            std.log.warn("  raw log capture failed for a resolver sweep chunk: {}", .{err});
+    }
     for (logs) |log| {
         if (log.topics.len == 0) continue;
         const sig = log.topics[0];

@@ -97,6 +97,15 @@ pub fn legacyEventSuperseded(self: *Indexer, log_address: Address, node: Hash, b
     return !row.is_legacy;
 }
 
+/// The name of a parent row the write buffer has not landed yet: during bulk sync a
+/// .eth registration earlier in the chunk is still buffered when its subnames'
+/// NewOwner events run.
+fn pendingParentName(self: *Indexer, parent_node: Hash) ?[]const u8 {
+    if (!self.write_buffer.active) return null;
+    const pending = self.write_buffer.pendingNewName(.v1, parent_node) orelse return null;
+    return pending.name;
+}
+
 /// Handle V1 ENS Registry NewOwner event
 /// NewOwner(bytes32 indexed node, bytes32 indexed label, address owner)
 /// This event is emitted when a subdomain is created
@@ -240,9 +249,13 @@ pub fn handleV1NewOwner(self: *Indexer, protocol: models.Protocol, log: rpc.Log)
     if (parent_node.eql(constants.WellKnown.root_namehash)) {
         // TLD: parent is root, no suffix needed
         parent_name_str = null;
+    } else if (pendingParentName(self, parent_node)) |pending_name| {
+        parent_name_str = pending_name;
     } else if (try names_storage.getNameByNamehashAndProtocol(self.database, parent_node, .v1)) |parent_record| {
         parent_record_to_free = parent_record;
         parent_name_str = parent_record.name;
+    } else if (parent_node.eql(self.root_node)) {
+        parent_name_str = self.root_name;
     }
 
     self.newowner_phase_ns[1] += zsys.nanoTimestamp() - ph_t;

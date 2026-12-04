@@ -126,8 +126,11 @@ pub fn main(init: std.process.Init) !void {
 
     switch (mode) {
         .backfill => {
-            std.log.info("Running in --backfill mode: rebuilding names from stored events", .{});
+            std.log.info("Running in --backfill mode: rebuilding V1 from the stored raw logs", .{});
             try idx.clearReplayStatus();
+            // No accounts rebuild here: it would wipe the table a V2 indexer sharing this
+            // database serves from. The replayed handlers re-record V1's observations, and
+            // the combined binary's --backfill rebuilds accounts in full.
             try idx.replayEventsToRebuildNames();
             try idx.writeReplayStatus();
             std.log.info("Backfill complete. Exiting.", .{});
