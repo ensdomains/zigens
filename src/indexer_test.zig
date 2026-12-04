@@ -1161,6 +1161,130 @@ test "backfillMissingEth2LDNames takes owner and expiry from the stored NameRegi
     try std.testing.expectEqual(@as(u64, 500), got.created_block);
 }
 
+const LegacyRegistryFixture = struct {
+    const db_mod = @import("storage/database.zig");
+    const Indexer = @import("indexer/indexer.zig").Indexer;
+    const Hash = @import("types/hash.zig").Hash;
+    const Address = @import("types/address.zig").Address;
+    const hash_mod = @import("types/hash.zig");
+    const abi = @import("indexer/abi.zig");
+
+    fn indexer(allocator: std.mem.Allocator, io: std.Io, database: *db_mod.Database) !Indexer {
+        var cfg = try @import("config.zig").Config.fromEnv(allocator);
+        cfg.status_port = null;
+        cfg.webhooks_enabled = false;
+        cfg.network = .mainnet;
+        cfg.v1_contracts = try @import("contracts.zig").getContractAddresses(.mainnet);
+        return Indexer.init(allocator, io, cfg, database, null);
+    }
+
+    fn addressWord(allocator: std.mem.Allocator, addr: Address) ![]u8 {
+        const data = try allocator.alloc(u8, 32);
+        @memset(data, 0);
+        @memcpy(data[12..32], &addr.bytes);
+        return data;
+    }
+
+    fn newOwner(idx: *Indexer, allocator: std.mem.Allocator, registry: Address, parent: Hash, label: []const u8, owner: Address, block: u64) !void {
+        const topics = try allocator.dupe(Hash, &.{ abi.EventSignatures.new_owner_hash, parent, try hash_mod.keccak256(allocator, label) });
+        try Indexer.handleV1NewOwner(idx, .v1, syntheticLog(registry, topics, try addressWord(allocator, owner), block, 1_600_000_000 + block));
+    }
+
+    fn transfer(idx: *Indexer, allocator: std.mem.Allocator, registry: Address, node: Hash, owner: Address, block: u64) !void {
+        const topics = try allocator.dupe(Hash, &.{ abi.EventSignatures.registry_transfer_hash, node });
+        try Indexer.handleV1RegistryTransfer(idx, .v1, syntheticLog(registry, topics, try addressWord(allocator, owner), block, 1_600_000_000 + block));
+    }
+
+    fn row(database: *db_mod.Database, node: Hash) !models_mod.Name {
+        return (try database.getNameByNamehashAndProtocol(node, .v1)) orelse error.NameMissing;
+    }
+};
+
+test "legacy registry: a subname under a legacy .eth name is indexed until the 2020 registry takes it over" {
+    const F = LegacyRegistryFixture;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    var database = try F.db_mod.Database.init(allocator, ":memory:");
+    defer database.deinit();
+    var idx = F.indexer(allocator, threaded.io(), &database) catch return;
+    defer idx.deinit();
+
+    const legacy = idx.config.v1_contracts.old_ens_registry;
+    const current = idx.config.v1_contracts.ens_registry;
+    const eth = try F.hash_mod.namehash(allocator, "eth");
+    const parent = try F.hash_mod.namehash(allocator, "alice.eth");
+    const sub = try F.hash_mod.namehash(allocator, "sub.alice.eth");
+    const owners = [_]F.Address{
+        try F.Address.fromHex("0x1111111111111111111111111111111111111111"),
+        try F.Address.fromHex("0x2222222222222222222222222222222222222222"),
+        try F.Address.fromHex("0x3333333333333333333333333333333333333333"),
+        try F.Address.fromHex("0x4444444444444444444444444444444444444444"),
+    };
+
+    // 2017-2019: the legacy registry is the only registry. The .eth name and its
+    // subname both come from it, so the subname is named under its parent.
+    try F.newOwner(&idx, allocator, legacy, eth, "alice", owners[0], 4_000_000);
+    try F.newOwner(&idx, allocator, legacy, parent, "sub", owners[0], 4_000_001);
+    {
+        var p = try F.row(&database, parent);
+        defer p.deinit(database.allocator);
+        try std.testing.expect(p.is_legacy);
+        var s = try F.row(&database, sub);
+        defer s.deinit(database.allocator);
+        try std.testing.expect(s.is_legacy);
+        try std.testing.expectEqualStrings(p.name.?, s.parent_name.?);
+    }
+
+    // After the 2020 migration the subname was not copied: the legacy registry
+    // still serves it, so its events still apply.
+    try F.transfer(&idx, allocator, legacy, sub, owners[1], 10_000_000);
+    {
+        var s = try F.row(&database, sub);
+        defer s.deinit(database.allocator);
+        try std.testing.expect(s.owner.eql(owners[1]));
+    }
+
+    // The owner moves it to the 2020 registry; from then on the legacy registry is ignored.
+    try F.newOwner(&idx, allocator, current, parent, "sub", owners[2], 10_000_001);
+    try F.transfer(&idx, allocator, legacy, sub, owners[3], 10_000_002);
+    {
+        var s = try F.row(&database, sub);
+        defer s.deinit(database.allocator);
+        try std.testing.expect(!s.is_legacy);
+        try std.testing.expect(s.owner.eql(owners[2]));
+    }
+}
+
+test "legacy registry: a 2020 registry NewOwner for a legacy .eth name marks it migrated" {
+    const F = LegacyRegistryFixture;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    var database = try F.db_mod.Database.init(allocator, ":memory:");
+    defer database.deinit();
+    var idx = F.indexer(allocator, threaded.io(), &database) catch return;
+    defer idx.deinit();
+
+    const eth = try F.hash_mod.namehash(allocator, "eth");
+    const node = try F.hash_mod.namehash(allocator, "bob.eth");
+    const owner = try F.Address.fromHex("0x1111111111111111111111111111111111111111");
+    const stale = try F.Address.fromHex("0x5555555555555555555555555555555555555555");
+
+    try F.newOwner(&idx, allocator, idx.config.v1_contracts.old_ens_registry, eth, "bob", owner, 4_000_000);
+    try F.newOwner(&idx, allocator, idx.config.v1_contracts.ens_registry, eth, "bob", owner, 9_400_000);
+    try F.transfer(&idx, allocator, idx.config.v1_contracts.old_ens_registry, node, stale, 9_400_001);
+
+    var r = try F.row(&database, node);
+    defer r.deinit(database.allocator);
+    try std.testing.expect(!r.is_legacy);
+    try std.testing.expect(r.owner.eql(owner));
+}
+
 test "buffered owner and resolver updates touch only their own protocol's row of a migrated name" {
     const F = SharedDbFixture;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -1200,4 +1324,48 @@ test "buffered owner and resolver updates touch only their own protocol's row of
     try std.testing.expect(v1.resolver.eql(v1_resolver));
     try std.testing.expect(v2.owner.eql(v2_owner));
     try std.testing.expect(v2.resolver.isZero());
+}
+
+test "a rainbow-resolved registration is labelled for the transfers and renewals that follow" {
+    const F = LegacyRegistryFixture;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    var database = try F.db_mod.Database.init(allocator, ":memory:");
+    defer database.deinit();
+    var idx = F.indexer(allocator, threaded.io(), &database) catch return;
+    defer idx.deinit();
+
+    // No controller event and no v1_labels row: only the rainbow table knows the label.
+    const label_hash = try F.hash_mod.keccak256(allocator, "dave");
+    try idx.rainbow_cache.put(label_hash.bytes, try idx.allocator.dupe(u8, "dave"));
+
+    const c = idx.config.v1_contracts;
+    const first = try F.Address.fromHex("0x1111111111111111111111111111111111111111");
+    const second = try F.Address.fromHex("0x2222222222222222222222222222222222222222");
+    var first_topic = F.Hash.zero;
+    @memcpy(first_topic.bytes[12..32], &first.bytes);
+    var second_topic = F.Hash.zero;
+    @memcpy(second_topic.bytes[12..32], &second.bytes);
+    var expires = [_]u8{0} ** 32;
+    std.mem.writeInt(u256, &expires, 1_900_000_000, .big);
+
+    try F.Indexer.handleV1BaseRegistrarNameRegistered(&idx, .v1, syntheticLog(c.base_registrar, try allocator.dupe(F.Hash, &.{ F.abi.EventSignatures.base_registrar_name_registered_hash, label_hash, first_topic }), try allocator.dupe(u8, &expires), 9_400_000, 1_580_000_000));
+    try F.Indexer.handleV1ERC721Transfer(&idx, .v1, syntheticLog(c.base_registrar, try allocator.dupe(F.Hash, &.{ F.abi.EventSignatures.erc721_transfer_hash, first_topic, second_topic, label_hash }), try allocator.alloc(u8, 0), 9_400_001, 1_580_000_001));
+
+    var row = try F.row(&database, try F.hash_mod.namehash(allocator, "dave.eth"));
+    defer row.deinit(database.allocator);
+    try std.testing.expect(row.owner.eql(second));
+
+    // Persisted, so a restart finds it without the rainbow table.
+    var token_buf: [66]u8 = undefined;
+    const token_hex = label_hash.toHexBuf(&token_buf);
+    var q = try F.db_mod.Query.init(&database, "SELECT label, source FROM v1_labels WHERE token_id = ?");
+    defer q.deinit();
+    try q.bindText(token_hex);
+    try std.testing.expect(try q.step());
+    try std.testing.expectEqualStrings("dave", q.getTextSlice(0).?);
+    try std.testing.expectEqualStrings("rainbow_table", q.getTextSlice(1).?);
 }

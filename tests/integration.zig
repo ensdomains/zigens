@@ -2057,6 +2057,39 @@ test "applyLatestResolverFromEvents sets the resolver from the latest ResolverUp
     try testing.expect(got.resolver.eql(try Address.fromHex(resolvers[1])));
 }
 
+test "reorg undo-log: V1 single-row writers capture only the V1 row of a migrated name" {
+    var gpa = std.heap.DebugAllocator(.{}){};
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+
+    var database = try testDb(allocator);
+    defer database.deinit();
+
+    const owner = try Address.fromHex("0x00000000000000000000000000000000000000aa");
+    var v1 = try makeReorgName(allocator, "captured.eth", .v1, owner, 100);
+    defer v1.deinit(allocator);
+    try database.insertName(v1);
+    var v2 = try makeReorgName(allocator, "captured.eth", .v2, owner, 100);
+    defer v2.deinit(allocator);
+    try database.insertName(v2);
+
+    // Both indexers near the tip: each protocol's cursor is armed.
+    try lib.storage.reorg_undo.setCursor(&database, .v2, 200);
+    try lib.storage.reorg_undo.setCursor(&database, .v1, 200);
+
+    try lib.storage.names.updateNameIsLegacy(&database, v1.namehash, true);
+    try lib.storage.names.updateNameTTL(&database, v1.namehash, 60);
+    try lib.storage.names.updateResolvedAddressToNull(&database, v1.namehash);
+    try lib.storage.names.markNameMigrated(&database, v1.namehash, owner);
+
+    var q = try lib.storage.Query.init(&database, "SELECT protocol, COUNT(*) FROM reorg_undo WHERE table_name = 'names' GROUP BY protocol ORDER BY protocol");
+    defer q.deinit();
+    try testing.expect(try q.step());
+    try testing.expectEqualStrings("v1", q.getTextSlice(0).?);
+    try testing.expectEqual(@as(i64, 4), q.getInt64(1));
+    try testing.expect(!(try q.step()));
+}
+
 test "reorg undo-log: key-scoped resolver text delete and created_block lowering revert" {
     var gpa = std.heap.DebugAllocator(.{}){};
     defer _ = gpa.deinit();
