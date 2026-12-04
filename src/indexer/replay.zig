@@ -1,28 +1,17 @@
-/// Replay module — rebuilds the `names` table from stored events.
-///
-/// Used by `--backfill` CLI mode: clears names, replays all events in order,
-/// and re-derives name records using the same storage functions as live indexing.
+/// Replay module for `--backfill`: rebuilds the V2 projections (and accounts) from the
+/// stored events. V1 is rebuilt from raw_logs instead (v1/raw_replay.zig).
 const std = @import("std");
 const zsys = @import("../utils/system.zig");
-const ens_name = @import("../utils/ens_name.zig");
-const constants = @import("../constants.zig");
 const db_module = @import("../storage/database.zig");
 const Query = db_module.Query;
 const Hash = @import("../types/hash.zig").Hash;
 const Address = @import("../types/address.zig").Address;
 const models = @import("../types/models.zig");
 const names_storage = @import("../storage/names.zig");
-const v1_names = @import("../utils/v1_names.zig");
 const Indexer = @import("indexer.zig").Indexer;
-const handlers_v1 = @import("v1/handlers.zig");
 const utils = @import("utils.zig");
 const reorg_undo = @import("../storage/reorg_undo.zig");
 const alias_sync = @import("v2/alias_sync.zig");
-
-const Keccak256 = std.crypto.hash.sha3.Keccak256;
-
-/// Commit interval: flush transaction every N events
-const COMMIT_INTERVAL: u64 = 100_000;
 
 /// Rebuild the V1 projections from the stored raw logs (see v1/raw_replay.zig).
 pub fn replayEventsToRebuildNames(self: *Indexer) !void {

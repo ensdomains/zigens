@@ -1,6 +1,9 @@
 //! V1 `--backfill`: rebuild every V1 projection by feeding the stored raw logs
-//! back through the live dispatch, so a rebuild runs exactly the handler code a
-//! live sync runs. Capture lives here too: every V1 dispatch site hands its logs
+//! back through the live dispatch, so a rebuild runs the handler code a live sync
+//! runs. Windows are a fixed `batch_size` blocks while live chunks are adaptive, so
+//! the group order inside a window (controllers before the registrar) can differ
+//! from live where a live chunk boundary fell elsewhere: a controller event in the
+//! next window cannot label a registration at the end of this one. Capture lives here too: every V1 dispatch site hands its logs
 //! to `capture` before the handlers see them, which is what lets a decoder fix
 //! recover an event the handler once rejected.
 
@@ -33,9 +36,11 @@ pub fn capture(self: *Indexer, protocol: models.Protocol, logs: []const rpc.Log,
     try raw_logs.insertBatch(self.database, protocol, rows);
 }
 
-/// Everything V1 dispatch writes, keyed by a `protocol` column. `accounts` is shared
-/// with V2 and rebuilt from both protocols' events afterwards (replayAccountsCore);
-/// `v1_labels` is a label dictionary that also holds RPC-healed labels, so it stays.
+/// Everything V1 dispatch writes, keyed by a `protocol` column. Kept, deliberately:
+/// `accounts` (shared with V2; the replayed handlers re-record V1's observations),
+/// `v1_labels` (a label dictionary that also holds RPC-healed labels) and
+/// `unknown_labels` (the healing backlog; replayed NewOwners re-queue what is still
+/// unknown, and rows whose names were deleted go with them through the FK cascade).
 const V1_TABLES = reorg_undo.PROTECTED_TABLES ++ [_][]const u8{
     "events",
     "event_attributions",
@@ -47,25 +52,28 @@ const V1_TABLES = reorg_undo.PROTECTED_TABLES ++ [_][]const u8{
 
 /// Clear the V1 projections and rebuild them from `raw_logs`. Refuses (before
 /// touching anything) when the stored logs cannot reproduce what is there: capture
-/// turned off, nothing stored while V1 events exist, or events older than the first
-/// stored log (a database indexed before capture existed).
+/// turned off, nothing stored while V1 events exist, or V1 events outside the span of
+/// the stored logs.
 pub fn replayV1(self: *Indexer) !void {
     const db = self.database;
     if (!self.config.raw_log_cache) {
         std.log.warn("V1 --backfill needs RAW_LOG_CACHE (the raw logs are its source); refusing to clear V1 data", .{});
         return error.RawLogCacheDisabled;
     }
-    const earliest_event = try minV1EventBlock(db);
+    const event_span = try v1EventSpan(db);
     const span = (try raw_logs.blockSpan(db, .v1)) orelse {
-        if (earliest_event != null) {
+        if (event_span != null) {
             std.log.warn("V1 events exist but raw_logs holds none; re-index V1 with RAW_LOG_CACHE on before using --backfill", .{});
             return error.RawLogCacheEmpty;
         }
         std.log.info("No V1 raw logs stored; nothing to replay", .{});
         return;
     };
-    if (earliest_event) |first| if (first < span[0]) {
-        std.log.warn("V1 events start at block {d} but raw_logs only from {d}; refusing to rebuild from a partial log", .{ first, span[0] });
+    // Both ends: events before the first stored log (indexed before capture existed)
+    // or after the last one (ingested by a path that did not capture). A gap in the
+    // middle is not detectable this way; see blueprint/operations.md.
+    if (event_span) |events| if (events[0] < span[0] or events[1] > span[1]) {
+        std.log.warn("V1 events cover blocks {d}-{d} but raw_logs only {d}-{d}; refusing to rebuild from a partial log", .{ events[0], events[1], span[0], span[1] });
         return error.RawLogCacheIncomplete;
     };
 
@@ -102,6 +110,7 @@ pub fn replayV1(self: *Indexer) !void {
 fn replayWindow(self: *Indexer, from: u64, to: u64) !u64 {
     var arena = std.heap.ArenaAllocator.init(self.allocator);
     defer arena.deinit();
+    defer self.clearBlockTimestampCache();
     const a = arena.allocator();
     const rows = try raw_logs.loadRange(self.database, a, .v1, from, to);
     if (rows.len == 0) return 0;
@@ -146,6 +155,8 @@ fn clearV1(self: *Indexer) !void {
     try db.beginTransaction();
     errdefer db.rollbackTransaction();
     try db.exec("DELETE FROM reorg_cursor WHERE protocol = 'v1'");
+    // Not another process's context: an indexer deletes its reorg_active row before
+    // each batch commits, so no committed row exists for this to remove.
     try db.exec("DELETE FROM reorg_active");
     try db.exec("DELETE FROM reorg_undo WHERE protocol = 'v1'");
     inline for (V1_TABLES) |table| {
@@ -162,9 +173,9 @@ fn clearV1(self: *Indexer) !void {
     self.clearAccountObsCache();
 }
 
-fn minV1EventBlock(db: *db_module.Database) !?u64 {
-    var q = try Query.init(db, "SELECT MIN(block_number) FROM events WHERE protocol = 'v1'");
+fn v1EventSpan(db: *db_module.Database) !?[2]u64 {
+    var q = try Query.init(db, "SELECT MIN(block_number), MAX(block_number) FROM events WHERE protocol = 'v1'");
     defer q.deinit();
     if (!try q.step() or q.isNull(0)) return null;
-    return @intCast(q.getInt64(0));
+    return .{ @intCast(q.getInt64(0)), @intCast(q.getInt64(1)) };
 }
