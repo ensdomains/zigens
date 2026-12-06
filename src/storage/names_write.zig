@@ -325,6 +325,20 @@ pub fn updateNameOwner(db: *Database, protocol: models.Protocol, namehash: Hash,
     db.noteNameWriteByNamehash(namehash);
 }
 
+pub fn updateNameRegistrant(db: *Database, protocol: models.Protocol, namehash: Hash, registrant: Address) !void {
+    try db.namesBarrier();
+    try reorg_undo.captureWhere(db, "names", "U", "namehash = ? AND protocol = ?", .{ namehash, protocol });
+    var q = try Query.initCached(db, "UPDATE names SET registrant = ?, updated_at = ? WHERE namehash = ? AND protocol = ?");
+    defer q.deinit();
+
+    try q.bindAddressBuf(registrant);
+    try q.bindInt64(zsys.timestamp());
+    try q.bindHashBuf(namehash);
+    try q.bindTextStatic(protocol.toString());
+    try q.exec();
+    db.noteNameWriteByNamehash(namehash);
+}
+
 /// Mark a V1 name as migrated to V2, updating owner to the migration controller.
 /// Sets migrated=true so the API can distinguish live V1 names from those that
 /// have been transferred to a V1→V2 migration controller (which is functionally

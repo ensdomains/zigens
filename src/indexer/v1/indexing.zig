@@ -8,6 +8,8 @@ const Hash = @import("../../types/hash.zig").Hash;
 const Address = @import("../../types/address.zig").Address;
 const Indexer = @import("../indexer.zig").Indexer;
 const utils = @import("../utils.zig");
+const event_config = @import("../event_config.zig");
+const handlers_v1 = @import("handlers.zig");
 const raw_replay = @import("raw_replay.zig");
 
 fn logChainOrder(_: void, a: rpc.Log, b: rpc.Log) bool {
@@ -585,112 +587,112 @@ pub const V1GroupStats = struct {
     name_wrapper_ms: i64 = 0,
 };
 
-/// Dispatch one chunk's V1 logs in dependency order: controllers first (they carry
-/// the labels the registrar handlers look up), then the registrar, the registries,
-/// the NameWrapper (then the renewals queued by wrapped-controller events) and the
-/// reverse registrar. Shared by live indexing and the raw-log replay, which is what
-/// keeps a `--backfill` identical to a live sync. The caller owns the write buffer.
+const V1Group = enum { controller, base_registrar, registry, name_wrapper, reverse_registrar };
+
+const TaggedLog = struct { log: rpc.Log, group: V1Group };
+
+fn taggedChainOrder(_: void, a: TaggedLog, b: TaggedLog) bool {
+    return logChainOrder({}, a.log, b.log);
+}
+
+fn dispatchTo(self: *Indexer, protocol: models.Protocol, comptime table: []const event_config.RegistryEventConfig, log: rpc.Log) !void {
+    inline for (table) |cfg| {
+        if (log.topics[0].eql(cfg.event_hash)) {
+            try cfg.handler(self, protocol, log);
+            return;
+        }
+    }
+}
+
+fn nsToMs(ns: i128) i64 {
+    return @intCast(@divTrunc(ns, std.time.ns_per_ms));
+}
+
+/// Dispatch one chunk's V1 logs in chain order, (block, log index), across all five
+/// contract groups, after caching the labels the controller logs carry
+/// (primeControllerLabels). Dispatching group by group (controllers, registrar,
+/// registries, wrapper) made a name's owner depend on where a chunk boundary fell: a
+/// registry NewOwner followed by an ERC721 Transfer ended on the registry's value in
+/// one chunk and on the transfer's when split. Shared by live indexing and the
+/// raw-log replay, which is what keeps a `--backfill` identical to a live sync. The
+/// caller owns the write buffer.
 pub fn dispatchV1Groups(self: *Indexer, protocol: models.Protocol, groups: V1Groups) !V1GroupStats {
     var stats: V1GroupStats = .{};
-    std.mem.sort(rpc.Log, groups.registry, {}, logChainOrder);
-
     try raw_replay.capture(self, protocol, groups.controller, .controller);
     try raw_replay.capture(self, protocol, groups.base_registrar, .base_registrar);
     try raw_replay.capture(self, protocol, groups.registry, .registry);
     try raw_replay.capture(self, protocol, groups.name_wrapper, .name_wrapper);
     try raw_replay.capture(self, protocol, groups.reverse_registrar, .reverse_registrar);
-
-    var timer = zsys.milliTimestamp();
-    for (groups.controller) |log| {
-        if (log.topics.len == 0) continue;
-        self.markEventBlock(protocol, log.block_number);
-        inline for (Indexer.V1_ETH_CONTROLLER_EVENTS) |cfg| {
-            if (log.topics[0].eql(cfg.event_hash)) {
-                try cfg.handler(self, protocol, log);
-                break;
-            }
-        }
-    }
-    stats.controller_ms = zsys.milliTimestamp() - timer;
-
-    timer = zsys.milliTimestamp();
-    for (groups.base_registrar) |log| {
-        if (log.topics.len == 0) continue;
-        self.markEventBlock(protocol, log.block_number);
-        inline for (Indexer.V1_BASE_REGISTRAR_EVENTS) |cfg| {
-            if (log.topics[0].eql(cfg.event_hash)) {
-                try cfg.handler(self, protocol, log);
-                break;
-            }
-        }
-    }
-    stats.base_registrar_ms = zsys.milliTimestamp() - timer;
-
-    timer = zsys.milliTimestamp();
-    var reg_type_ns = [_]i128{0} ** Indexer.V1_REGISTRY_EVENTS.len;
-    var reg_type_count = [_]usize{0} ** Indexer.V1_REGISTRY_EVENTS.len;
-    self.newowner_phase_ns = [_]i128{0} ** 5;
-    for (groups.registry) |log| {
-        if (log.topics.len == 0) continue;
-        self.markEventBlock(protocol, log.block_number);
-        inline for (Indexer.V1_REGISTRY_EVENTS, 0..) |cfg, type_i| {
-            if (log.topics[0].eql(cfg.event_hash)) {
-                const h0 = zsys.nanoTimestamp();
-                try cfg.handler(self, protocol, log);
-                reg_type_ns[type_i] += zsys.nanoTimestamp() - h0;
-                reg_type_count[type_i] += 1;
-                break;
-            }
-        }
-    }
-    stats.registry_ms = zsys.milliTimestamp() - timer;
-    // Spike forensics: when the registry group ran hot, name the handler.
-    if (stats.registry_ms > 5000) {
-        inline for (Indexer.V1_REGISTRY_EVENTS, 0..) |cfg, type_i| {
-            if (reg_type_count[type_i] > 0) {
-                std.log.info("    reg breakdown: {s} {d} events in {d}ms", .{
-                    cfg.name,
-                    reg_type_count[type_i],
-                    @as(i64, @intCast(@divTrunc(reg_type_ns[type_i], std.time.ns_per_ms))),
-                });
-            }
-        }
-        const ph = self.newowner_phase_ns;
-        std.log.info("    NewOwner phases: resolve={d}ms parent={d}ms rw={d}ms unknown={d}ms emit={d}ms", .{
-            @as(i64, @intCast(@divTrunc(ph[0], std.time.ns_per_ms))),
-            @as(i64, @intCast(@divTrunc(ph[1], std.time.ns_per_ms))),
-            @as(i64, @intCast(@divTrunc(ph[2], std.time.ns_per_ms))),
-            @as(i64, @intCast(@divTrunc(ph[3], std.time.ns_per_ms))),
-            @as(i64, @intCast(@divTrunc(ph[4], std.time.ns_per_ms))),
-        });
-    }
-
-    timer = zsys.milliTimestamp();
-    for (groups.name_wrapper) |log| {
-        if (log.topics.len == 0) continue;
-        self.markEventBlock(protocol, log.block_number);
-        inline for (Indexer.V1_NAME_WRAPPER_EVENTS) |cfg| {
-            if (log.topics[0].eql(cfg.event_hash)) {
-                try cfg.handler(self, protocol, log);
-                break;
-            }
-        }
-    }
-    stats.name_wrapper_ms = zsys.milliTimestamp() - timer;
-    try self.applyPendingWrapperRenewals();
-
-    for (groups.reverse_registrar) |log| {
-        if (log.topics.len == 0) continue;
-        self.markEventBlock(protocol, log.block_number);
-        inline for (Indexer.V1_REVERSE_REGISTRAR_EVENTS) |cfg| {
-            if (log.topics[0].eql(cfg.event_hash)) {
-                try cfg.handler(self, protocol, log);
-                break;
-            }
-        }
-    }
+    try handlers_v1.primeControllerLabels(self, groups.controller);
 
     stats.events = groups.controller.len + groups.base_registrar.len + groups.registry.len +
         groups.name_wrapper.len + groups.reverse_registrar.len;
+    const ordered = try self.allocator.alloc(TaggedLog, stats.events);
+    defer self.allocator.free(ordered);
+    var n: usize = 0;
+    for (groups.controller) |log| {
+        ordered[n] = .{ .log = log, .group = .controller };
+        n += 1;
+    }
+    for (groups.base_registrar) |log| {
+        ordered[n] = .{ .log = log, .group = .base_registrar };
+        n += 1;
+    }
+    for (groups.registry) |log| {
+        ordered[n] = .{ .log = log, .group = .registry };
+        n += 1;
+    }
+    for (groups.name_wrapper) |log| {
+        ordered[n] = .{ .log = log, .group = .name_wrapper };
+        n += 1;
+    }
+    for (groups.reverse_registrar) |log| {
+        ordered[n] = .{ .log = log, .group = .reverse_registrar };
+        n += 1;
+    }
+    std.mem.sort(TaggedLog, ordered, {}, taggedChainOrder);
+
+    var group_ns = [_]i128{0} ** 5;
+    var reg_type_ns = [_]i128{0} ** Indexer.V1_REGISTRY_EVENTS.len;
+    var reg_type_count = [_]usize{0} ** Indexer.V1_REGISTRY_EVENTS.len;
+    self.newowner_phase_ns = [_]i128{0} ** 5;
+    for (ordered) |tagged| {
+        const log = tagged.log;
+        if (log.topics.len == 0) continue;
+        self.markEventBlock(protocol, log.block_number);
+        const t0 = zsys.nanoTimestamp();
+        switch (tagged.group) {
+            .controller => try dispatchTo(self, protocol, &Indexer.V1_ETH_CONTROLLER_EVENTS, log),
+            .base_registrar => try dispatchTo(self, protocol, &Indexer.V1_BASE_REGISTRAR_EVENTS, log),
+            .registry => {
+                inline for (Indexer.V1_REGISTRY_EVENTS, 0..) |cfg, type_i| {
+                    if (log.topics[0].eql(cfg.event_hash)) {
+                        try cfg.handler(self, protocol, log);
+                        reg_type_ns[type_i] += zsys.nanoTimestamp() - t0;
+                        reg_type_count[type_i] += 1;
+                        break;
+                    }
+                }
+            },
+            .name_wrapper => try dispatchTo(self, protocol, &Indexer.V1_NAME_WRAPPER_EVENTS, log),
+            .reverse_registrar => try dispatchTo(self, protocol, &Indexer.V1_REVERSE_REGISTRAR_EVENTS, log),
+        }
+        group_ns[@intFromEnum(tagged.group)] += zsys.nanoTimestamp() - t0;
+    }
+    try self.applyPendingWrapperRenewals();
+
+    stats.controller_ms = nsToMs(group_ns[@intFromEnum(V1Group.controller)]);
+    stats.base_registrar_ms = nsToMs(group_ns[@intFromEnum(V1Group.base_registrar)]);
+    stats.registry_ms = nsToMs(group_ns[@intFromEnum(V1Group.registry)]);
+    stats.name_wrapper_ms = nsToMs(group_ns[@intFromEnum(V1Group.name_wrapper)]);
+    if (stats.registry_ms > 5000) {
+        inline for (Indexer.V1_REGISTRY_EVENTS, 0..) |cfg, type_i| {
+            if (reg_type_count[type_i] > 0) {
+                std.log.info("    reg breakdown: {s} {d} events in {d}ms", .{ cfg.name, reg_type_count[type_i], nsToMs(reg_type_ns[type_i]) });
+            }
+        }
+        const ph = self.newowner_phase_ns;
+        std.log.info("    NewOwner phases: resolve={d}ms parent={d}ms rw={d}ms unknown={d}ms emit={d}ms", .{ nsToMs(ph[0]), nsToMs(ph[1]), nsToMs(ph[2]), nsToMs(ph[3]), nsToMs(ph[4]) });
+    }
     return stats;
 }

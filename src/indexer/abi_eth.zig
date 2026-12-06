@@ -155,6 +155,8 @@ fn validateAgainstSchema(data: []const u8, types: []const eth.abi_types.AbiType)
 
 /// Decode the entire `data` against a list of types using eth.zig's tested
 /// codec. Caller owns the returned slice and must call `freeValues`.
+pub const AbiType = eth.abi_types.AbiType;
+
 pub fn decodeValues(data: []const u8, types: []const eth.abi_types.AbiType, allocator: std.mem.Allocator) ![]eth.abi_encode.AbiValue {
     try validateAgainstSchema(data, types);
     return eth.abi_decode.decodeValues(data, types, allocator);

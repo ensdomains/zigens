@@ -170,6 +170,7 @@ pub const WriteBuffer = struct {
         record: ?models.Name = null,
         /// Pending field updates (applied at flush time for existing DB names).
         owner: ?Address = null,
+        registrant: ?Address = null,
         expiry: ?u64 = null,
         resolver: ?Address = null,
         /// Wrapper state: set via NameWrapped
@@ -345,6 +346,21 @@ pub const WriteBuffer = struct {
         } else {
             // Name exists in DB, record pending update
             gop.value_ptr.* = .{ .is_new = false, .owner = owner };
+        }
+    }
+
+    pub fn updateNameRegistrant(self: *WriteBuffer, protocol: models.Protocol, namehash: Hash, registrant: Address) !void {
+        const key = nameKey(protocol, namehash);
+        const gop = try self.names.getOrPut(key);
+
+        if (gop.found_existing) {
+            if (gop.value_ptr.is_new) {
+                gop.value_ptr.record.?.registrant = registrant;
+            } else {
+                gop.value_ptr.registrant = registrant;
+            }
+        } else {
+            gop.value_ptr.* = .{ .is_new = false, .registrant = registrant };
         }
     }
 
@@ -755,8 +771,8 @@ pub const WriteBuffer = struct {
     const NamesFlushStats = struct {
         inserted: usize = 0,
         updated: usize = 0,
-        op_ns: [8]i128 = @splat(0),
-        op_count: [8]usize = @splat(0),
+        op_ns: [9]i128 = @splat(0),
+        op_count: [9]usize = @splat(0),
     };
 
     pub fn flush(self: *WriteBuffer, db: *Database) !void {
@@ -779,8 +795,8 @@ pub const WriteBuffer = struct {
     fn flushNamesInner(self: *WriteBuffer, db: *Database, stats: *NamesFlushStats) !void {
         var names_inserted: usize = 0;
         var names_updated: usize = 0;
-        var op_ns: [8]i128 = @splat(0);
-        var op_count: [8]usize = @splat(0);
+        var op_ns: [9]i128 = @splat(0);
+        var op_count: [9]usize = @splat(0);
 
         // 1. Flush names (events may reference names). New names are collected
         // and written in one multi-row upsert pass below — on a remote
@@ -793,6 +809,8 @@ pub const WriteBuffer = struct {
         // multi-row statement per column instead of one per name.
         var owner_rows: std.ArrayList(bulk_entities.NameAddressUpdate) = .empty;
         defer owner_rows.deinit(self.allocator);
+        var registrant_rows: std.ArrayList(bulk_entities.NameAddressUpdate) = .empty;
+        defer registrant_rows.deinit(self.allocator);
         var resolver_rows: std.ArrayList(bulk_entities.NameAddressUpdate) = .empty;
         defer resolver_rows.deinit(self.allocator);
 
@@ -810,9 +828,10 @@ pub const WriteBuffer = struct {
                 const key_protocol = entry.key_ptr.protocol;
                 const address_only = bn.migrated_to == null and bn.expiry == null and bn.wrapper_state == null and
                     !bn.unwrap and bn.fuses_update == null and bn.wrapper_expiry_update == null and
-                    bn.wrapper_renewal == null and (bn.owner != null or bn.resolver != null);
+                    bn.wrapper_renewal == null and (bn.owner != null or bn.registrant != null or bn.resolver != null);
                 if (address_only) {
                     if (bn.owner) |owner| try owner_rows.append(self.allocator, .{ .protocol = key_protocol, .namehash = namehash, .value = owner });
+                    if (bn.registrant) |registrant| try registrant_rows.append(self.allocator, .{ .protocol = key_protocol, .namehash = namehash, .value = registrant });
                     if (bn.resolver) |resolver| try resolver_rows.append(self.allocator, .{ .protocol = key_protocol, .namehash = namehash, .value = resolver });
                     names_updated += 1;
                     continue;
@@ -846,6 +865,12 @@ pub const WriteBuffer = struct {
                     try names_storage.updateNameOwner(db, key_protocol, namehash, owner);
                     op_ns[3] += zsys.nanoTimestamp() - t0;
                     op_count[3] += 1;
+                }
+                if (bn.registrant) |registrant| {
+                    const t0 = zsys.nanoTimestamp();
+                    try names_storage.updateNameRegistrant(db, key_protocol, namehash, registrant);
+                    op_ns[8] += zsys.nanoTimestamp() - t0;
+                    op_count[8] += 1;
                 }
                 if (bn.expiry) |expiry| {
                     const t0 = zsys.nanoTimestamp();
@@ -902,6 +927,12 @@ pub const WriteBuffer = struct {
             op_ns[3] += zsys.nanoTimestamp() - t0;
             op_count[3] += owner_rows.items.len;
         }
+        if (registrant_rows.items.len > 0) {
+            const t0 = zsys.nanoTimestamp();
+            try bulk_entities.updateNameAddressColumnBatch(db, .registrant, registrant_rows.items);
+            op_ns[8] += zsys.nanoTimestamp() - t0;
+            op_count[8] += registrant_rows.items.len;
+        }
         if (resolver_rows.items.len > 0) {
             const t0 = zsys.nanoTimestamp();
             try bulk_entities.updateNameAddressColumnBatch(db, .resolver, resolver_rows.items);
@@ -916,7 +947,7 @@ pub const WriteBuffer = struct {
         }
     }
 
-    fn flushRest(self: *WriteBuffer, db: *Database, timer: i64, names_inserted: usize, names_updated: usize, names_ms: i64, op_ns: [8]i128, op_count: [8]usize) !void {
+    fn flushRest(self: *WriteBuffer, db: *Database, timer: i64, names_inserted: usize, names_updated: usize, names_ms: i64, op_ns: [9]i128, op_count: [9]usize) !void {
         const wal_before = db.walFileSize() orelse 0;
 
         // 1b. Flush EAC roles — one deduped multi-row upsert (the map already
@@ -1112,7 +1143,7 @@ pub const WriteBuffer = struct {
         const entity_rows = self.registrations.items.len + self.economics.count() + self.resolver_entities.items.len + self.accounts.items.len;
         if (self.events.items.len > 0 or names_inserted > 0 or names_updated > 0 or role_upserts > 0 or role_deletes > 0 or entity_rows > 0) {
             if (names_ms > 5000) {
-                const op_labels = [8][]const u8{ "ins", "unwrap", "wrapstate", "owner", "expiry", "resolver", "fuses", "wrapexp" };
+                const op_labels = [9][]const u8{ "ins", "unwrap", "wrapstate", "owner", "expiry", "resolver", "fuses", "wrapexp", "registrant" };
                 for (op_labels, 0..) |label, i| {
                     if (op_count[i] > 0) {
                         std.log.info("    names breakdown: {s} {d} stmts in {d}ms", .{ label, op_count[i], @as(i64, @intCast(@divTrunc(op_ns[i], std.time.ns_per_ms))) });

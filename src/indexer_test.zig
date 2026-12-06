@@ -1706,7 +1706,9 @@ test "a rainbow-resolved registration is labelled for the transfers and renewals
 
     var row = try F.row(&database, try F.hash_mod.namehash(allocator, "dave.eth"));
     defer row.deinit(database.allocator);
-    try std.testing.expect(row.owner.eql(second));
+    // The token moved, so the registrant follows it; the registry owner is untouched.
+    try std.testing.expect(row.registrant.eql(second));
+    try std.testing.expect(row.owner.eql(first));
 
     // Persisted, so a restart finds it without the rainbow table.
     var token_buf: [66]u8 = undefined;
@@ -1717,6 +1719,167 @@ test "a rainbow-resolved registration is labelled for the transfers and renewals
     try std.testing.expect(try q.step());
     try std.testing.expectEqualStrings("dave", q.getTextSlice(0).?);
     try std.testing.expectEqualStrings("rainbow_table", q.getTextSlice(1).?);
+}
+
+const ChainOrderFixture = struct {
+    const F = LegacyRegistryFixture;
+    const rpc = @import("rpc/client.zig");
+    const indexing = @import("indexer/v1/indexing.zig");
+
+    fn logAt(address: F.Address, topics: []F.Hash, data: []u8, block: u64, log_index: u32) rpc.Log {
+        var log = syntheticLog(address, topics, data, block, 1_600_000_000 + block);
+        log.log_index = log_index;
+        return log;
+    }
+
+    fn addrTopic(addr: F.Address) F.Hash {
+        var topic = F.Hash.zero;
+        @memcpy(topic.bytes[12..32], &addr.bytes);
+        return topic;
+    }
+
+    fn word(allocator: std.mem.Allocator, value: u256) ![]u8 {
+        const data = try allocator.alloc(u8, 32);
+        std.mem.writeInt(u256, data[0..32], value, .big);
+        return data;
+    }
+
+    /// Data of the 2020 controller's NameRegistered(string name, bytes32 indexed label,
+    /// address indexed owner, uint256 cost, uint256 expires).
+    fn controllerRegisteredData(allocator: std.mem.Allocator, name: []const u8, cost: u256, expires: u256) ![]u8 {
+        const data = try allocator.alloc(u8, 160);
+        @memset(data, 0);
+        data[31] = 0x60;
+        std.mem.writeInt(u256, data[32..64], cost, .big);
+        std.mem.writeInt(u256, data[64..96], expires, .big);
+        data[127] = @intCast(name.len);
+        @memcpy(data[128 .. 128 + name.len], name);
+        return data;
+    }
+
+    fn dispatchChunk(idx: *F.Indexer, database: *F.db_mod.Database, groups: indexing.V1Groups) !void {
+        try database.beginTransaction();
+        idx.write_buffer.active = true;
+        _ = try indexing.dispatchV1Groups(idx, .v1, groups);
+        idx.write_buffer.active = false;
+        try idx.write_buffer.flush(database);
+        try database.commitTransaction();
+    }
+
+    fn transferEventsFor(database: *F.db_mod.Database, nh: F.Hash) !usize {
+        var nh_buf: [66]u8 = undefined;
+        const evs = try database.getEventsFiltered(.{ .namehash = nh.toHexBuf(&nh_buf), .limit = 10 });
+        defer {
+            for (evs) |*e| e.deinit(database.allocator);
+            database.allocator.free(evs);
+        }
+        var count: usize = 0;
+        for (evs) |e| {
+            if (e.event_type == .transfer) count += 1;
+        }
+        return count;
+    }
+};
+
+test "V1 dispatch runs in chain order: the controller's NameRegistered lands after the registrar's and still labels and prices the name" {
+    const C = ChainOrderFixture;
+    const F = C.F;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    var database = try F.db_mod.Database.init(allocator, ":memory:");
+    defer database.deinit();
+    var idx = F.indexer(allocator, threaded.io(), &database) catch return;
+    defer idx.deinit();
+    const c = idx.config.v1_contracts;
+    const sigs = F.abi.EventSignatures;
+    const eth = try F.hash_mod.namehash(allocator, "eth");
+    const label = try F.hash_mod.keccak256(allocator, "erin");
+    const user = try F.Address.fromHex("0x1111111111111111111111111111111111111111");
+    const controller = c.eth_registrar_controller;
+    const block: u64 = 16_000_000;
+
+    // One registration tx as the chain emits it: mint to the controller, registry
+    // NewOwner to the controller, the registrar's NameRegistered, the reclaim to the
+    // user, the token to the user, and the controller's NameRegistered last.
+    var base = [_]C.rpc.Log{
+        C.logAt(c.base_registrar, try allocator.dupe(F.Hash, &.{ sigs.erc721_transfer_hash, C.addrTopic(F.Address.zero), C.addrTopic(controller), label }), try allocator.alloc(u8, 0), block, 0),
+        C.logAt(c.base_registrar, try allocator.dupe(F.Hash, &.{ sigs.base_registrar_name_registered_hash, label, C.addrTopic(controller) }), try C.word(allocator, 1_900_000_000), block, 2),
+        C.logAt(c.base_registrar, try allocator.dupe(F.Hash, &.{ sigs.erc721_transfer_hash, C.addrTopic(controller), C.addrTopic(user), label }), try allocator.alloc(u8, 0), block, 5),
+    };
+    var registry = [_]C.rpc.Log{
+        C.logAt(c.ens_registry, try allocator.dupe(F.Hash, &.{ sigs.new_owner_hash, eth, label }), try F.addressWord(allocator, controller), block, 1),
+        C.logAt(c.ens_registry, try allocator.dupe(F.Hash, &.{ sigs.new_owner_hash, eth, label }), try F.addressWord(allocator, user), block, 4),
+    };
+    var ctrl = [_]C.rpc.Log{
+        C.logAt(controller, try allocator.dupe(F.Hash, &.{ sigs.controller_name_registered_hash, label, C.addrTopic(user) }), try C.controllerRegisteredData(allocator, "erin", 1000, 1_900_000_000), block, 6),
+    };
+    try C.dispatchChunk(&idx, &database, .{ .controller = &ctrl, .base_registrar = &base, .registry = &registry, .name_wrapper = &.{}, .reverse_registrar = &.{} });
+
+    const nh = try F.hash_mod.namehash(allocator, "erin.eth");
+    var row = try F.row(&database, nh);
+    defer row.deinit(database.allocator);
+    try std.testing.expectEqualStrings("erin.eth", row.name.?);
+    try std.testing.expect(row.owner.eql(user));
+    try std.testing.expect(row.registrant.eql(user));
+    var q = try F.db_mod.Query.init(&database, "SELECT base_cost FROM registrations WHERE protocol = 'v1' AND namehash = ?");
+    defer q.deinit();
+    try q.bindHash(nh);
+    try std.testing.expect(try q.step());
+    try std.testing.expectEqualStrings("1000", q.getTextSlice(0).?);
+}
+
+test "a .eth 2LD NewOwner moves the owner and an ERC721 Transfer only the registrant, in one chunk or split across two" {
+    const C = ChainOrderFixture;
+    const F = C.F;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    var database = try F.db_mod.Database.init(allocator, ":memory:");
+    defer database.deinit();
+    var idx = F.indexer(allocator, threaded.io(), &database) catch return;
+    defer idx.deinit();
+    const c = idx.config.v1_contracts;
+    const sigs = F.abi.EventSignatures;
+    const eth = try F.hash_mod.namehash(allocator, "eth");
+    const registrant = try F.Address.fromHex("0x1111111111111111111111111111111111111111");
+    const manager = try F.Address.fromHex("0x2222222222222222222222222222222222222222");
+    const buyer = try F.Address.fromHex("0x3333333333333333333333333333333333333333");
+
+    // Mainnet token 0x448d92…: NewOwner at 16000191, then the sale at 16001196. The
+    // second name runs 10k blocks later so its synthetic tx hashes stay distinct.
+    for ([_]struct { label: []const u8, split: bool, base: u64 }{ .{ .label = "fay", .split = false, .base = 16_000_000 }, .{ .label = "gus", .split = true, .base = 16_010_000 } }) |case| {
+        const label_hash = try F.hash_mod.keccak256(allocator, case.label);
+        try idx.rainbow_cache.put(label_hash.bytes, try idx.allocator.dupe(u8, case.label));
+        var registered = [_]C.rpc.Log{
+            C.logAt(c.base_registrar, try allocator.dupe(F.Hash, &.{ sigs.base_registrar_name_registered_hash, label_hash, C.addrTopic(registrant) }), try C.word(allocator, 1_900_000_000), case.base, 0),
+        };
+        try C.dispatchChunk(&idx, &database, .{ .controller = &.{}, .base_registrar = &registered, .registry = &.{}, .name_wrapper = &.{}, .reverse_registrar = &.{} });
+        var reclaim = [_]C.rpc.Log{
+            C.logAt(c.ens_registry, try allocator.dupe(F.Hash, &.{ sigs.new_owner_hash, eth, label_hash }), try F.addressWord(allocator, manager), case.base + 191, 3),
+        };
+        var sale = [_]C.rpc.Log{
+            C.logAt(c.base_registrar, try allocator.dupe(F.Hash, &.{ sigs.erc721_transfer_hash, C.addrTopic(registrant), C.addrTopic(buyer), label_hash }), try allocator.alloc(u8, 0), case.base + 1196, 7),
+        };
+        if (case.split) {
+            try C.dispatchChunk(&idx, &database, .{ .controller = &.{}, .base_registrar = &.{}, .registry = &reclaim, .name_wrapper = &.{}, .reverse_registrar = &.{} });
+            try C.dispatchChunk(&idx, &database, .{ .controller = &.{}, .base_registrar = &sale, .registry = &.{}, .name_wrapper = &.{}, .reverse_registrar = &.{} });
+        } else {
+            try C.dispatchChunk(&idx, &database, .{ .controller = &.{}, .base_registrar = &sale, .registry = &reclaim, .name_wrapper = &.{}, .reverse_registrar = &.{} });
+        }
+        const nh = try F.hash_mod.namehash(allocator, try std.fmt.allocPrint(allocator, "{s}.eth", .{case.label}));
+        var row = try F.row(&database, nh);
+        defer row.deinit(database.allocator);
+        try std.testing.expect(row.owner.eql(manager));
+        try std.testing.expect(row.registrant.eql(buyer));
+        // The reclaim is the one owner change here, and it leaves a Transfer event; the
+        // sale's event is filed under the token, not the name.
+        try std.testing.expectEqual(@as(usize, 1), try C.transferEventsFor(&database, nh));
+    }
 }
 
 test "relinkMigratedV2Names links an unlocked migration without carrying wrapper state" {

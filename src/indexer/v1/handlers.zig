@@ -188,8 +188,16 @@ pub fn handleV1NewOwner(self: *Indexer, protocol: models.Protocol, log: rpc.Log)
     // the registry event only marks a row the legacy registry created as migrated.
     // On the legacy registry there is no indexed registrar, so the event creates it.
     if (parent_node.eql(self.root_node) and !is_legacy) {
-        std.log.debug("V1 NewOwner for .eth 2LD (skipping - handled by BaseRegistrar): labelhash={s}", .{labelhash_hex});
         names_storage.updateNameIsLegacy(self.database, subdomain_namehash, false) catch {};
+        if (self.write_buffer.active) {
+            try self.write_buffer.updateNameOwner(.v1, subdomain_namehash, owner);
+        } else {
+            try names_storage.updateNameOwner(self.database, .v1, subdomain_namehash, owner);
+        }
+        const event_data = try std.fmt.allocPrint(self.allocator, "{{\"parentNode\":\"{s}\",\"labelhash\":\"{s}\",\"subdomain\":\"{s}\",\"owner\":\"{s}\"}}", .{
+            parent_hex, labelhash_hex, subdomain_hex, owner_hex,
+        });
+        try utils.emitEvent(self, protocol, log, .transfer, null, subdomain_namehash, event_data);
         return;
     }
 
@@ -889,7 +897,7 @@ pub fn handleV1ERC721Transfer(self: *Indexer, protocol: models.Protocol, log: rp
 
     std.log.debug("V1 ERC721 Transfer: from={s} to={s} tokenId={d}", .{ from_hex, to_hex, token_id });
 
-    // Try to update the name's owner if we know the label
+    // The token follows the registrant; the registry's NewOwner/Transfer own `owner`.
     // Convert token_id to hex for lookup
     const token_id_hex = try utils.tokenIdToHex(self.allocator, token_id);
     defer self.allocator.free(token_id_hex);
@@ -921,11 +929,10 @@ pub fn handleV1ERC721Transfer(self: *Indexer, protocol: models.Protocol, log: rp
                 to_hex,
             });
         } else {
-            // Update the name's owner (normal transfer)
             if (self.write_buffer.active) {
-                try self.write_buffer.updateNameOwner(.v1, namehash, to);
+                try self.write_buffer.updateNameRegistrant(.v1, namehash, to);
             } else {
-                try names_storage.updateNameOwner(self.database, .v1, namehash, to);
+                try names_storage.updateNameRegistrant(self.database, .v1, namehash, to);
             }
 
             // Subgraph parity (`Registrar.ts:287, 313-327`): the Registration's
@@ -936,7 +943,7 @@ pub fn handleV1ERC721Transfer(self: *Indexer, protocol: models.Protocol, log: rp
                 std.log.debug("updateRegistrationRegistrant failed: {}", .{err});
             };
 
-            std.log.debug("Updated V1 name ownership: {s} -> {s}", .{ label, to_hex });
+            std.log.debug("Updated V1 name registrant: {s} -> {s}", .{ label, to_hex });
         }
     } else {
         // This is expected - not all transfers correspond to known names
@@ -1373,6 +1380,32 @@ pub fn handleV1ControllerRemoved(self: *Indexer, protocol: models.Protocol, log:
 ///
 /// `name` ownership transfers to `emitEvent`; caller must hold it on the
 /// indexer allocator (typically duped out of the schema-decoded borrow).
+/// Cache the labels a chunk's controller logs carry before any of the chunk is
+/// dispatched. In every registration tx the registrar's NameRegistered precedes the
+/// controller's, so a chain-ordered dispatch would otherwise insert the name as a
+/// placeholder and heal it one log later.
+pub fn primeControllerLabels(self: *Indexer, logs: []const rpc.Log) !void {
+    const sigs = abi.EventSignatures;
+    for (logs) |log| {
+        if (log.topics.len < 2) continue;
+        const sig = log.topics[0];
+        const types: []const abi.AbiType = if (sig.eql(sigs.controller_name_registered_hash))
+            &.{ .string, .uint256, .uint256 }
+        else if (sig.eql(sigs.wrapped_controller_name_registered_hash))
+            &.{ .string, .uint256, .uint256, .uint256 }
+        else if (sig.eql(sigs.unwrapped_controller_name_registered_hash))
+            &.{ .string, .uint256, .uint256, .uint256, .bytes32 }
+        else if (sig.eql(sigs.basenames_controller_name_registered_hash))
+            &.{ .string, .uint256 }
+        else
+            continue;
+        const values = abi.decodeValues(log.data, types, self.allocator) catch continue;
+        defer abi.freeValues(values, self.allocator);
+        var label_hash_buf: [66]u8 = undefined;
+        try self.putCachedV1Label(log.topics[1].toHexBuf(&label_hash_buf), values[0].string);
+    }
+}
+
 fn writeControllerRegistration(
     self: *Indexer,
     protocol: models.Protocol,
