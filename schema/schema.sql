@@ -725,8 +725,9 @@ CREATE TABLE IF NOT EXISTS events (
 -- Every log a V1 handler was given, exactly as fetched, so `--backfill` can rebuild the
 -- V1 projections (events included) by re-running the live handlers without the RPC.
 -- `source` is the dispatch group the log arrived in (controller, base_registrar,
--- registry, name_wrapper, reverse_registrar, resolver); `topics` is comma-joined hex.
--- RAW_LOG_CACHE=false turns capture off.
+-- registry, name_wrapper, reverse_registrar, resolver); `topics` is the 32-byte topics
+-- back to back and `data` the payload as emitted, both raw so the table costs what the
+-- logs weigh. RAW_LOG_CACHE=false turns capture off.
 CREATE TABLE IF NOT EXISTS raw_logs (
   protocol TEXT NOT NULL,
   block_number INTEGER NOT NULL,
@@ -735,8 +736,8 @@ CREATE TABLE IF NOT EXISTS raw_logs (
   tx_index INTEGER NOT NULL,
   block_timestamp INTEGER NOT NULL,
   address TEXT NOT NULL,
-  topics TEXT NOT NULL,
-  data TEXT NOT NULL,
+  topics BLOB NOT NULL,
+  data BLOB NOT NULL,
   source TEXT NOT NULL,
   PRIMARY KEY (protocol, block_number, log_index)
 );

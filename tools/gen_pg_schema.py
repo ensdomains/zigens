@@ -31,6 +31,7 @@ FORBIDDEN = [
     (r"\bAUTOINCREMENT\b", "AUTOINCREMENT"),
     (r"\bINTEGER\b", "INTEGER (should be BIGINT/BIGSERIAL)"),
     (r"\bBOOLEAN\b", "BOOLEAN (should be SMALLINT)"),
+    (r"\bBLOB\b", "BLOB (should be BYTEA)"),
     (r"\bWITHOUT\s+ROWID\b", "WITHOUT ROWID"),
     (r"strftime", "strftime()"),
     (r"json_extract", "json_extract()"),
@@ -53,8 +54,9 @@ def transpile(sql: str) -> str:
     sql = re.sub(r"strftime\(\s*'%s'\s*,\s*'now'\s*\)", "EXTRACT(EPOCH FROM now())::bigint", sql)
     # 4. JSON field extraction in DDL (the events expression index).
     sql = re.sub(r"json_extract\(\s*(\w+)\s*,\s*'\$\.(\w+)'\s*\)", r"(\1::jsonb ->> '\2')", sql)
-    # 5. all remaining INTEGER column types -> BIGINT.
+    # 5. all remaining INTEGER column types -> BIGINT; binary columns -> BYTEA.
     sql = re.sub(r"\bINTEGER\b", "BIGINT", sql)
+    sql = re.sub(r"\bBLOB\b", "BYTEA", sql)
     # 6. seed-row upserts: SQLite's INSERT OR IGNORE -> PG's ON CONFLICT DO NOTHING.
     #    Non-greedy up to the statement-terminating ';' (seed VALUES carry no ';').
     sql = re.sub(
