@@ -516,7 +516,6 @@ pub const Indexer = struct {
     pub const indexV1EventsChunked = v1_indexing.indexV1EventsChunked;
     pub const indexAllV1Events = v1_indexing.indexAllV1Events;
     pub const v1EraStart = sync_driver.v1EraStart;
-    pub const indexPreMigrationRegistryEvents = v1_indexing.indexPreMigrationRegistryEvents;
 
     // Persistence chokepoints — implementations in persistence.zig.
     pub const insertEventAndNotify = persistence.insertEventAndNotify;

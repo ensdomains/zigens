@@ -9,6 +9,11 @@ const Address = @import("../../types/address.zig").Address;
 const Indexer = @import("../indexer.zig").Indexer;
 const utils = @import("../utils.zig");
 
+fn logChainOrder(_: void, a: rpc.Log, b: rpc.Log) bool {
+    if (a.block_number != b.block_number) return a.block_number < b.block_number;
+    return a.log_index < b.log_index;
+}
+
 /// Generic chunked batch event indexing for V1 events with adaptive chunk sizing
 /// Dynamically adjusts chunk size based on event density to optimize RPC calls
 pub fn indexV1EventsChunked(
@@ -192,11 +197,9 @@ pub fn indexV1EventsChunked(
 pub fn indexAllV1Events(self: *Indexer, protocol: models.Protocol, client: *rpc.Client, from_block: u64, to_block: u64) !void {
     if (protocol != .v1) return; // V1 events only exist on mainnet L1
 
-    // Index Old ENS Registry pre-migration events FIRST (only for blocks before
-    // the V1 Permanent Registrar migration). The Temporary Registrar (auction)
-    // contract has been intentionally removed — it was 2017-2019 only and its
-    // tables were not used by any client.
-    try indexPreMigrationRegistryEvents(self, protocol, client, from_block, to_block);
+    // The 2017-2019 Temporary Registrar (auction) is intentionally not indexed:
+    // its handlers had data-corruption bugs and no client used its tables. The
+    // legacy registry itself is fetched with the 2020 one in the registry group.
 
     // Predictive adaptive chunk sizing
     const MIN_CHUNK_SIZE: u64 = constants.RpcBatching.min_chunk_size;
@@ -357,12 +360,20 @@ pub fn indexAllV1Events(self: *Indexer, protocol: models.Protocol, client: *rpc.
                 .topic0_or = &base_registrar_topics,
             };
 
-            // [2] ENS Registry
-            const ens_registry_addr = [_]Address{self.config.v1_contracts.ens_registry};
+            // [2] ENS Registry, plus the legacy registry for its whole life: subnames
+            // were never copied to the 2020 registry, which falls back to the legacy
+            // one, so the legacy registry stays live for every node that has not
+            // migrated. One request keeps both registries' logs in chain order, which
+            // the migrated-node check in the handlers depends on.
+            const registry_addrs_all = [_]Address{ self.config.v1_contracts.ens_registry, self.config.v1_contracts.old_ens_registry };
+            const registry_addrs: []const Address = if (self.config.v1_contracts.old_ens_registry.isZero())
+                registry_addrs_all[0..1]
+            else
+                registry_addrs_all[0..];
             requests[2] = .{
                 .from_block = chunk_start,
                 .to_block = chunk_end,
-                .addresses = &ens_registry_addr,
+                .addresses = registry_addrs,
                 .topic0_or = &registry_topics,
             };
 
@@ -472,6 +483,7 @@ pub fn indexAllV1Events(self: *Indexer, protocol: models.Protocol, client: *rpc.
             // 3. ENS Registry events
             const registry_timer = zsys.milliTimestamp();
             const registry_logs = batch_results[2];
+            std.mem.sort(rpc.Log, registry_logs, {}, logChainOrder);
             total_events += registry_logs.len;
             var reg_type_ns = [_]i128{0} ** Indexer.V1_REGISTRY_EVENTS.len;
             var reg_type_count = [_]usize{0} ** Indexer.V1_REGISTRY_EVENTS.len;
@@ -636,173 +648,6 @@ pub fn indexAllV1Events(self: *Indexer, protocol: models.Protocol, client: *rpc.
                 if (chunk_start <= to_block) {
                     self.rate_limiter.acquire();
                 }
-            }
-            break :retry_loop;
-        }
-    }
-}
-
-/// Index pre-migration events: Old ENS Registry only, in a single batched pass.
-/// Old ENS Registry (0x314159...): NewOwner, Transfer, NewResolver, NewTTL
-/// Active from May 2017 (block 3327417) to May 2019 (block ~9380410).
-///
-/// Note: the 2017-2019 Temporary Registrar (auction) contract used to be indexed
-/// here as well. It has been removed (audit finding #8): the auction handlers had
-/// data-corruption bugs and no client consumed the auction tables. The schema
-/// tables (`temp_auctions`, `temp_bids`, `temp_bid_reveals`, `temp_invalidations`)
-/// remain in `schema/008_temporary_registrar.sql` so existing DBs don't error on
-/// startup, but they are no longer populated.
-pub fn indexPreMigrationRegistryEvents(self: *Indexer, protocol: models.Protocol, client: *rpc.Client, from_block: u64, to_block: u64) !void {
-    if (protocol != .v1) return; // Old ENS Registry only exists on mainnet L1
-
-    // V1 Permanent Registrar migration block (from contract config)
-    const v1_migration_block = self.config.v1_contracts.v1_migration_block;
-    if (v1_migration_block == 0) return; // Testnets don't have a pre-migration era
-    if (from_block >= v1_migration_block) return; // No pre-migration events after migration
-
-    // Adjust to_block to not exceed migration block
-    const adjusted_to_block = if (to_block >= v1_migration_block) v1_migration_block - 1 else to_block;
-
-    // Use old ENS registry for pre-migration period (new registry didn't exist yet)
-    const old_registry = self.config.v1_contracts.old_ens_registry;
-
-    // Single contract, batched per event topic
-    const total_event_configs = Indexer.V1_REGISTRY_EVENTS.len;
-
-    const ContractEventPair = struct {
-        address: Address,
-        config: Indexer.RegistryEventConfig,
-    };
-
-    var pairs: [total_event_configs]ContractEventPair = undefined;
-    var idx: usize = 0;
-
-    for (Indexer.V1_REGISTRY_EVENTS) |event_cfg| {
-        pairs[idx] = .{
-            .address = old_registry,
-            .config = event_cfg,
-        };
-        idx += 1;
-    }
-
-    // Adaptive chunked indexing (single pass over the block range)
-    const MIN_CHUNK_SIZE: u64 = constants.RpcBatching.min_chunk_size;
-    const MAX_CHUNK_SIZE: u64 = self.config.batch_size;
-    const TARGET_EVENTS_PER_CHUNK: usize = 25000;
-
-    // Pre-migration era is sparse (~0.01 events/block), start with large chunks
-    var current_chunk_size: u64 = 10000;
-    var events_per_block: f64 = 0.1;
-    var chunk_start = from_block;
-
-    while (chunk_start <= adjusted_to_block) {
-        const predicted_chunk_size = blk: {
-            if (events_per_block < 0.1) {
-                break :blk MAX_CHUNK_SIZE;
-            }
-            const calculated = @as(u64, @intFromFloat(@ceil(@as(f64, @floatFromInt(TARGET_EVENTS_PER_CHUNK)) / events_per_block)));
-            break :blk @min(MAX_CHUNK_SIZE, @max(MIN_CHUNK_SIZE, calculated));
-        };
-        current_chunk_size = predicted_chunk_size;
-
-        var retry_chunk_size = current_chunk_size;
-        const ABSOLUTE_MIN_CHUNK: u64 = 10;
-
-        retry_loop: while (true) {
-            const chunk_end = @min(chunk_start + retry_chunk_size - 1, adjusted_to_block);
-            const blocks_in_chunk = chunk_end - chunk_start + 1;
-
-            std.log.info("Indexing pre-migration events from blocks {d}-{d} (chunk_size={d}, predicted_density={d:.2} events/block)", .{
-                chunk_start,
-                chunk_end,
-                retry_chunk_size,
-                events_per_block,
-            });
-
-            // Build batch requests for all event types across both contracts
-            var batch_requests = try self.allocator.alloc(rpc.Client.BatchGetLogsRequest, total_event_configs);
-            defer self.allocator.free(batch_requests);
-
-            var topics_arrays = try self.allocator.alloc([]const ?Hash, total_event_configs);
-            defer {
-                for (topics_arrays) |topics| {
-                    self.allocator.free(topics);
-                }
-                self.allocator.free(topics_arrays);
-            }
-
-            for (&pairs, 0..) |*pair, i| {
-                var topics = try self.allocator.alloc(?Hash, 1);
-                topics[0] = pair.config.event_hash;
-                topics_arrays[i] = topics;
-
-                batch_requests[i] = .{
-                    .from_block = chunk_start,
-                    .to_block = chunk_end,
-                    .address = pair.address,
-                    .topics = topics,
-                };
-            }
-
-            const batch_results = client.getLogsBatch(batch_requests) catch |err| {
-                if ((err == error.RpcError or err == error.RpcRateLimited or err == error.StreamTooLong) and retry_chunk_size > ABSOLUTE_MIN_CHUNK) {
-                    retry_chunk_size = @max(ABSOLUTE_MIN_CHUNK, retry_chunk_size / 2);
-                    std.log.warn("  🔄 Buffer overflow! Retrying with smaller chunk: {d} blocks", .{retry_chunk_size});
-                    continue :retry_loop;
-                }
-                return err;
-            };
-            defer utils.deinitBatchResults(self.allocator, batch_results);
-            self.warmBlockTimestampCache(protocol, batch_results);
-
-            var total_events: usize = 0;
-            for (&pairs, 0..) |*pair, i| {
-                const logs = batch_results[i];
-                total_events += logs.len;
-
-                if (logs.len > 0) {
-                    const contract_name = "Old ENS Registry";
-                    std.log.info("  Found {d} {s} {s} event{s}", .{
-                        logs.len,
-                        contract_name,
-                        pair.config.name,
-                        if (logs.len == 1) "" else "s",
-                    });
-                }
-
-                for (logs) |log| {
-                    self.markEventBlock(protocol, log.block_number);
-                    try pair.config.handler(self, protocol, log);
-                }
-            }
-
-            // Update density estimate
-            const actual_events_per_block = @as(f64, @floatFromInt(total_events)) / @as(f64, @floatFromInt(blocks_in_chunk));
-            const LEARNING_RATE = 0.3;
-            const old_density = events_per_block;
-            events_per_block = events_per_block * (1.0 - LEARNING_RATE) + actual_events_per_block * LEARNING_RATE;
-
-            const ideal_chunk_size = @as(f64, @floatFromInt(TARGET_EVENTS_PER_CHUNK)) / @max(0.001, events_per_block);
-            const size_ratio = ideal_chunk_size / @as(f64, @floatFromInt(retry_chunk_size));
-            const scale_factor = std.math.pow(f64, size_ratio, 0.5);
-            const next_chunk_size = @min(MAX_CHUNK_SIZE, @max(MIN_CHUNK_SIZE, @as(u64, @intFromFloat(@as(f64, @floatFromInt(retry_chunk_size)) * scale_factor))));
-
-            if (total_events > TARGET_EVENTS_PER_CHUNK * 2) {
-                std.log.info("  ⚠️  High density: {d} events ({d:.2}→{d:.2} events/block), next chunk: {d} blocks", .{
-                    total_events, old_density, events_per_block, next_chunk_size,
-                });
-            } else if (total_events < TARGET_EVENTS_PER_CHUNK / 2) {
-                std.log.info("  ✅ Low density: {d} events ({d:.2}→{d:.2} events/block), next chunk: {d} blocks", .{
-                    total_events, old_density, events_per_block, next_chunk_size,
-                });
-            }
-
-            // Apply learned chunk size for next iteration
-            current_chunk_size = next_chunk_size;
-
-            chunk_start = chunk_end + 1;
-            if (chunk_start <= adjusted_to_block) {
-                zsys.sleep(constants.Timing.rpc_batch_delay_ms * std.time.ns_per_ms);
             }
             break :retry_loop;
         }
