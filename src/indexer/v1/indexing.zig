@@ -423,8 +423,6 @@ pub fn indexAllV1Events(self: *Indexer, protocol: models.Protocol, client: *rpc.
             self.warmBlockTimestampCache(protocol, batch_results);
             const fetch_elapsed = zsys.milliTimestamp() - fetch_timer;
 
-            // Track controller count before processing to detect new controllers
-            const controller_count_before = active_controllers.len;
             var total_events: usize = 0;
 
             // Activate the write buffer for batched DB writes — EXCEPT within the reorg
@@ -489,13 +487,13 @@ pub fn indexAllV1Events(self: *Indexer, protocol: models.Protocol, client: *rpc.
                 rb_ms,
             });
 
-            // Check if new controllers were added during processing
             var has_new_controller = false;
             if (self.v1_active_controllers == null) {
                 const controllers_after = try self.getOrLoadActiveControllers();
-                if (controllers_after.len > controller_count_before) {
+                if (controllerNotFetched(controller_addrs, controllers_after)) |missing| {
                     has_new_controller = true;
-                    std.log.warn("  New controller discovered! Reprocessing chunk {d}-{d}", .{ chunk_start, chunk_end });
+                    var missing_buf: [42]u8 = undefined;
+                    std.log.warn("  Controller {s} was added inside chunk {d}-{d}; fetching the chunk again to include its logs", .{ missing.toHexBuf(&missing_buf), chunk_start, chunk_end });
                 }
             }
 
@@ -552,6 +550,22 @@ pub fn indexAllV1Events(self: *Indexer, protocol: models.Protocol, client: *rpc.
             break :retry_loop;
         }
     }
+}
+
+/// The first controller that is active after a chunk but was not part of the
+/// chunk's controller fetch, or null when the fetch covered them all. Counting
+/// controllers is not enough: mainnet once removed one controller and added
+/// another ten blocks later, which left the count unchanged. A controller added
+/// and removed within the same chunk is not active afterwards and needs no
+/// refetch; the ETH renewer does exactly that to the NameWrapper on every renewal.
+pub fn controllerNotFetched(fetched: []const Address, active_after: []const Address) ?Address {
+    for (active_after) |controller| {
+        const seen = for (fetched) |f| {
+            if (f.eql(controller)) break true;
+        } else false;
+        if (!seen) return controller;
+    }
+    return null;
 }
 
 /// One chunk's V1 logs, split by the contract group they were fetched for.

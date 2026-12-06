@@ -77,6 +77,32 @@ test "Approved event signature matches the deployed PublicResolver topic" {
     try std.testing.expectEqualSlices(u8, &expect_bytes, &abi.EventSignatures.approved_hash.bytes);
 }
 
+test "controllerNotFetched: a controller swapped in mid-chunk triggers a refetch, one added and removed does not" {
+    const indexing = @import("indexer/v1/indexing.zig");
+    const Address = @import("types/address.zig").Address;
+    const migration = try Address.fromHex("0x6109dd117aa5486605fc85e040ab00163a75c662");
+    const controller_2020 = try Address.fromHex("0x283af0b28c62c092c9727f1ee09c02ca627eb7f5");
+    const proxy = try Address.fromHex("0xcf60916b6cb4753f58533808fa610fcbd4098ec0");
+    const wrapper = try Address.fromHex("0xd4416b13d2b3a9abae7acd5d6c2bbdbe25686401");
+
+    // The mainnet handover: one controller out, another in, same count.
+    const fetched = [_]Address{ proxy, migration };
+    const after_swap = [_]Address{ proxy, controller_2020 };
+    try std.testing.expect(indexing.controllerNotFetched(&fetched, &after_swap).?.eql(controller_2020));
+
+    // Nothing changed, or a controller was only removed: the fetch already covered everything.
+    try std.testing.expect(indexing.controllerNotFetched(&fetched, &fetched) == null);
+    const after_removal = [_]Address{proxy};
+    try std.testing.expect(indexing.controllerNotFetched(&fetched, &after_removal) == null);
+
+    // The ETH renewer adds and removes the NameWrapper within one renewal. It is
+    // not active afterwards, so no refetch; left active, it would be.
+    const renewer_fetched = [_]Address{proxy};
+    try std.testing.expect(indexing.controllerNotFetched(&renewer_fetched, &after_removal) == null);
+    const wrapper_still_active = [_]Address{ proxy, wrapper };
+    try std.testing.expect(indexing.controllerNotFetched(&renewer_fetched, &wrapper_still_active).?.eql(wrapper));
+}
+
 test "basenames flow: controller preimage + registrar registration land under base.eth" {
     // Mini-flow through the REAL handlers with NETWORK=base: the controller event
     // supplies the label preimage, then the registrar event materializes
