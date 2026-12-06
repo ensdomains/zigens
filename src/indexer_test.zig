@@ -1915,3 +1915,31 @@ test "relinkMigratedV2Names links an unlocked migration without carrying wrapper
     try std.testing.expect(!got.is_wrapped);
     try std.testing.expect(got.wrapper_fuses == null);
 }
+
+test "the init-gap heal ledger covers V1 resolvers: a seeded target is due, and a failed sweep stays owed" {
+    const F = LegacyRegistryFixture;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    var database = try F.db_mod.Database.init(allocator, ":memory:");
+    defer database.deinit();
+    var idx = F.indexer(allocator, threaded.io(), &database) catch return;
+    defer idx.deinit();
+    const discovery_backfill = @import("indexer/discovery_backfill.zig");
+    const resolver = "0x4976fb03c32e5b8cfe2b6ccb31c09ba78ebaba41";
+
+    // A V1 resolver the ordinary pass registered owes a sweep once seeded.
+    try database.registerResolver(.v1, resolver, 9_400_000);
+    try std.testing.expect(!idx.hasDueInitGapHeals(.v1));
+    try idx.seedInitGapHealTargets(.v1);
+    try std.testing.expect(idx.hasDueInitGapHeals(.v1));
+    try std.testing.expect(!idx.hasDueInitGapHeals(.v2));
+
+    // A sweep that failed is counted and stays owed instead of vanishing.
+    try std.testing.expectEqual(@as(u32, 1), try database.recordHealTargetFailure(discovery_backfill.RESOLVER_HEAL_TASK, .v1, resolver, 0));
+    try std.testing.expect(idx.hasDueInitGapHeals(.v1));
+    try database.recordHealTargetSuccess(discovery_backfill.RESOLVER_HEAL_TASK, .v1, resolver);
+    try std.testing.expect(!idx.hasDueInitGapHeals(.v1));
+}

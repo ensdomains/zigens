@@ -379,9 +379,8 @@ fn targetLessThan(_: void, a: Target, b: Target) bool {
 }
 
 /// Sweep every contract in `addrs` from its deployment block to `to_block`
-/// and record each one's outcome in the init-gap heal ledger (v2 only, the
-/// ledger's authoritative protocol). Never fails: a failed group is logged
-/// and its targets stay owed in the ledger.
+/// and record each one's outcome in the init-gap heal ledger. Never fails: a
+/// failed group is logged and its targets stay owed in the ledger.
 /// `ceils`, when given, is aligned with `addrs` and caps each target's sweep
 /// individually; 0 means "unknown, use `to_block`". Pass null to sweep every
 /// address to `to_block` (the discovery-time path already knows its own ceiling
@@ -745,7 +744,6 @@ fn growChunk(self: *Indexer, size: u64) u64 {
 
 /// Ledger recording. `err == null` is success (including "nothing to sweep").
 fn recordOutcome(self: *Indexer, kind: Kind, protocol: models.Protocol, addr: Address, err: ?anyerror) void {
-    if (protocol != .v2) return;
     var buf: [42]u8 = undefined;
     const hex = addr.toHexBuf(&buf);
     const task = kind.task();

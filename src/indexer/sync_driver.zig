@@ -222,10 +222,12 @@ pub fn start(self: *Indexer) !void {
             // never sees them. Seed registers every known contract once; drain
             // sweeps owed targets with per-target retry accounting. Cursor is
             // disarmed here (either branch above), which drain requires.
-            self.seedInitGapHealTargets(.v2) catch |err| {
-                std.log.err("Failed to seed init-gap heal targets: {}", .{err});
-            };
-            self.drainInitGapHeals(.v2, self.v1_client);
+            for ([_]models.Protocol{ .v1, .v2 }) |heal_protocol| {
+                self.seedInitGapHealTargets(heal_protocol) catch |err| {
+                    std.log.err("Failed to seed {s} init-gap heal targets: {}", .{ heal_protocol.toString(), err });
+                };
+                self.drainInitGapHeals(heal_protocol, self.v1_client);
+            }
             std.log.info("Running unknown labels backfill...", .{});
             self.backfillUnknownLabels() catch |err| {
                 std.log.err("Failed to backfill unknown labels: {}", .{err});
@@ -259,12 +261,13 @@ pub fn start(self: *Indexer) !void {
         // sweeps write historical events, so disarm the reorg cursor exactly
         // like the completion-path heals — a captured write would let a later
         // rollback delete healed rows. The next indexProtocol re-arms it.
-        if (self.initial_sync_complete.load(.acquire) and self.hasDueInitGapHeals(.v2)) {
+        if (self.initial_sync_complete.load(.acquire) and (self.hasDueInitGapHeals(.v1) or self.hasDueInitGapHeals(.v2))) {
             reorg_undo.clearCursor(self.database, .v1) catch |err|
                 std.log.warn("reorg undo-log: failed to clear v1 cursor before heal drain: {}", .{err});
             reorg_undo.clearCursor(self.database, .v2) catch |err|
                 std.log.warn("reorg undo-log: failed to clear v2 cursor before heal drain: {}", .{err});
             self.invalidateReorgCursor();
+            self.drainInitGapHeals(.v1, self.v1_client);
             self.drainInitGapHeals(.v2, self.v1_client);
         }
 
@@ -380,15 +383,13 @@ pub fn startSingleProtocol(self: *Indexer, protocol: models.Protocol) !void {
                     self.invalidateReorgCursor();
                 }
 
-                if (protocol == .v2) {
-                    // Init-gap heals over the durable per-target ledger — see
-                    // the combined loop. Cursor is disarmed here (either branch
-                    // above), which drainInitGapHeals requires.
-                    self.seedInitGapHealTargets(.v2) catch |err| {
-                        std.log.err("Failed to seed init-gap heal targets: {}", .{err});
-                    };
-                    self.drainInitGapHeals(.v2, client);
-                }
+                // Init-gap heals over the durable per-target ledger — see
+                // the combined loop. Cursor is disarmed here (either branch
+                // above), which drainInitGapHeals requires.
+                self.seedInitGapHealTargets(protocol) catch |err| {
+                    std.log.err("Failed to seed init-gap heal targets: {}", .{err});
+                };
+                self.drainInitGapHeals(protocol, client);
 
                 if (self.webhook_manager) |wm| {
                     std.log.info("Initial sync complete - starting webhook workers", .{});
@@ -459,11 +460,11 @@ pub fn startSingleProtocol(self: *Indexer, protocol: models.Protocol) !void {
 
         // Retry owed init-gap heal sweeps — see the combined loop for the
         // cursor-disarm rationale. The next indexProtocol re-arms it.
-        if (protocol == .v2 and self.initial_sync_complete.load(.acquire) and self.hasDueInitGapHeals(.v2)) {
-            reorg_undo.clearCursor(self.database, .v2) catch |err|
-                std.log.warn("reorg undo-log: failed to clear v2 cursor before heal drain: {}", .{err});
+        if (self.initial_sync_complete.load(.acquire) and self.hasDueInitGapHeals(protocol)) {
+            reorg_undo.clearCursor(self.database, protocol) catch |err|
+                std.log.warn("reorg undo-log: failed to clear {s} cursor before heal drain: {}", .{ protocol.toString(), err });
             self.invalidateReorgCursor();
-            self.drainInitGapHeals(.v2, client);
+            self.drainInitGapHeals(protocol, client);
         }
 
         // Sleep for poll interval before next iteration; wakes early on SIGTERM.

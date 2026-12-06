@@ -674,7 +674,6 @@ const HEAL_BUDGET_MS: i64 = 20_000;
 /// initial-sync completion; enqueue is INSERT OR IGNORE, so completed targets
 /// stay completed and re-seeding on every restart is free.
 pub fn seedInitGapHealTargets(self: *Indexer, protocol: models.Protocol) !void {
-    if (protocol != .v2) return;
     const db_mod = @import("../storage/database.zig");
     inline for (.{
         .{ RESOLVER_HEAL_TASK, "SELECT address FROM known_resolvers WHERE protocol = ?" },
@@ -693,13 +692,11 @@ pub fn seedInitGapHealTargets(self: *Indexer, protocol: models.Protocol) !void {
 }
 
 pub fn hasDueInitGapHeals(self: *Indexer, protocol: models.Protocol) bool {
-    if (protocol != .v2) return false;
     const retry_before = zsys.timestamp() - HEAL_RETRY_SPACING_SECS;
     return self.database.hasPendingHealTargets(protocol, HEAL_MAX_ATTEMPTS, retry_before) catch false;
 }
 
 pub fn drainInitGapHeals(self: *Indexer, protocol: models.Protocol, client: *rpc.Client) void {
-    if (protocol != .v2) return;
     const retry_before = zsys.timestamp() - HEAL_RETRY_SPACING_SECS;
     // One deadline shared by both tasks, so a cycle's total heal cost is bounded
     // rather than doubled. Whatever the resolver pass leaves is what the
@@ -756,8 +753,6 @@ fn drainHealTask(self: *Indexer, kind: discovery_backfill.Kind, protocol: models
 /// restart or crash mid-sweep drops the sweep silently and permanently.
 /// recordOutcome clears the row when the sweep lands.
 fn oweDiscoverySweep(self: *Indexer, kind: discovery_backfill.Kind, protocol: models.Protocol, addrs: []const Address) void {
-    // The ledger — like recordOutcome — is v2-only.
-    if (protocol != .v2) return;
     const task = switch (kind) {
         .resolver => RESOLVER_HEAL_TASK,
         .subregistry => SUBREGISTRY_HEAL_TASK,
