@@ -1288,18 +1288,17 @@ test "legacy registry: a 2020 registry NewOwner for a legacy .eth name marks it 
 
 fn v1Snapshot(allocator: std.mem.Allocator, database: *LegacyRegistryFixture.db_mod.Database) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
-    const queries = [_][]const u8{
-        "SELECT namehash, COALESCE(name,''), COALESCE(label,''), owner, resolver, expiry, is_legacy, is_wrapped, COALESCE(parent_name,''), created_block FROM names WHERE protocol = 'v1' ORDER BY namehash",
-        "SELECT event_type, block_number, log_index, contract_address, COALESCE(namehash,''), data FROM events WHERE protocol = 'v1' ORDER BY block_number, log_index",
-        "SELECT resolver, namehash, coin_type, address FROM resolver_addresses WHERE protocol = 'v1' ORDER BY resolver, namehash, coin_type",
-        "SELECT namehash, registrant, COALESCE(expiry, 0), block_number FROM registrations WHERE protocol = 'v1' ORDER BY block_number",
+    const queries = [_]struct { sql: []const u8, cols: usize }{
+        .{ .sql = "SELECT namehash, COALESCE(name,''), COALESCE(label,''), owner, resolver, expiry, is_legacy, is_wrapped, COALESCE(parent_name,''), created_block FROM names WHERE protocol = 'v1' ORDER BY namehash", .cols = 10 },
+        .{ .sql = "SELECT event_type, block_number, log_index, contract_address, COALESCE(namehash,''), data FROM events WHERE protocol = 'v1' ORDER BY block_number, log_index", .cols = 6 },
+        .{ .sql = "SELECT resolver, namehash, coin_type, address FROM resolver_addresses WHERE protocol = 'v1' ORDER BY resolver, namehash, coin_type", .cols = 4 },
+        .{ .sql = "SELECT namehash, registrant, COALESCE(expiry, 0), block_number FROM registrations WHERE protocol = 'v1' ORDER BY block_number", .cols = 4 },
     };
-    for (queries) |sql| {
-        var q = try LegacyRegistryFixture.db_mod.Query.init(database, sql);
+    for (queries) |query| {
+        var q = try LegacyRegistryFixture.db_mod.Query.init(database, query.sql);
         defer q.deinit();
-        const cols = std.mem.count(u8, sql[0..std.mem.indexOf(u8, sql, " FROM ").?], ",") + 1;
         while (try q.step()) {
-            for (0..cols) |c| {
+            for (0..query.cols) |c| {
                 if (q.getTextSlice(c)) |t| try out.appendSlice(allocator, t) else try out.print(allocator, "{d}", .{q.getInt64(c)});
                 try out.append(allocator, '|');
             }
