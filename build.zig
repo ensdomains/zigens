@@ -593,6 +593,24 @@ pub fn build(b: *std.Build) void {
     const run_storage_heal_targets_tests = b.addRunArtifact(storage_heal_targets_tests);
     run_storage_heal_targets_tests.setCwd(b.path("."));
 
+    // Storage tests - raw log cache (the V1 --backfill source; blob columns on both drivers)
+    const storage_raw_logs_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/storage/raw_logs_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "helpers", .module = helpers_mod },
+                .{ .name = "lib", .module = lib_mod },
+            },
+        }),
+    });
+    storage_raw_logs_tests.root_module.link_libc = true;
+    storage_raw_logs_tests.root_module.linkSystemLibrary("sqlite3", .{});
+
+    const run_storage_raw_logs_tests = b.addRunArtifact(storage_raw_logs_tests);
+    run_storage_raw_logs_tests.setCwd(b.path("."));
+
     // Storage tests - bulk-flush batch inserts (events + names)
     const storage_batch_insert_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -793,6 +811,7 @@ pub fn build(b: *std.Build) void {
     storage_test_step.dependOn(&run_storage_roles_tests.step);
     storage_test_step.dependOn(&run_storage_webhooks_tests.step);
     storage_test_step.dependOn(&run_storage_heal_targets_tests.step);
+    storage_test_step.dependOn(&run_storage_raw_logs_tests.step);
     storage_test_step.dependOn(&run_storage_page_loaders_tests.step);
     storage_test_step.dependOn(&run_storage_batch_insert_tests.step);
     storage_test_step.dependOn(&run_storage_name_prefetch_tests.step);
@@ -818,6 +837,7 @@ pub fn build(b: *std.Build) void {
         storage_query_tests,
         storage_webhooks_tests,
         storage_heal_targets_tests,
+        storage_raw_logs_tests,
         storage_page_loaders_tests,
         storage_batch_insert_tests,
         storage_name_prefetch_tests,
@@ -843,6 +863,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_storage_roles_tests.step);
     test_step.dependOn(&run_storage_webhooks_tests.step);
     test_step.dependOn(&run_storage_heal_targets_tests.step);
+    test_step.dependOn(&run_storage_raw_logs_tests.step);
     test_step.dependOn(&run_storage_batch_insert_tests.step);
     test_step.dependOn(&run_storage_name_prefetch_tests.step);
     test_step.dependOn(&run_storage_registry_entries_tests.step);

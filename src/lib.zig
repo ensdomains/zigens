@@ -25,6 +25,7 @@ pub const storage = struct {
     pub const name_aliases = @import("storage/name_aliases.zig");
     pub const name_prefetch = @import("storage/name_prefetch.zig");
     pub const names_registry = @import("storage/names_registry.zig");
+    pub const raw_logs = @import("storage/raw_logs.zig");
     pub const db_open = @import("storage/db_open.zig");
     pub const pool = @import("storage/pool.zig");
 };
