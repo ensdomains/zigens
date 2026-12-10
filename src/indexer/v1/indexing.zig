@@ -8,6 +8,12 @@ const Hash = @import("../../types/hash.zig").Hash;
 const Address = @import("../../types/address.zig").Address;
 const Indexer = @import("../indexer.zig").Indexer;
 const utils = @import("../utils.zig");
+const raw_replay = @import("raw_replay.zig");
+
+fn logChainOrder(_: void, a: rpc.Log, b: rpc.Log) bool {
+    if (a.block_number != b.block_number) return a.block_number < b.block_number;
+    return a.log_index < b.log_index;
+}
 
 /// Generic chunked batch event indexing for V1 events with adaptive chunk sizing
 /// Dynamically adjusts chunk size based on event density to optimize RPC calls
@@ -192,11 +198,9 @@ pub fn indexV1EventsChunked(
 pub fn indexAllV1Events(self: *Indexer, protocol: models.Protocol, client: *rpc.Client, from_block: u64, to_block: u64) !void {
     if (protocol != .v1) return; // V1 events only exist on mainnet L1
 
-    // Index Old ENS Registry pre-migration events FIRST (only for blocks before
-    // the V1 Permanent Registrar migration). The Temporary Registrar (auction)
-    // contract has been intentionally removed — it was 2017-2019 only and its
-    // tables were not used by any client.
-    try indexPreMigrationRegistryEvents(self, protocol, client, from_block, to_block);
+    // The 2017-2019 Temporary Registrar (auction) is intentionally not indexed:
+    // its handlers had data-corruption bugs and no client used its tables. The
+    // legacy registry itself is fetched with the 2020 one in the registry group.
 
     // Predictive adaptive chunk sizing
     const MIN_CHUNK_SIZE: u64 = constants.RpcBatching.min_chunk_size;
@@ -357,12 +361,20 @@ pub fn indexAllV1Events(self: *Indexer, protocol: models.Protocol, client: *rpc.
                 .topic0_or = &base_registrar_topics,
             };
 
-            // [2] ENS Registry
-            const ens_registry_addr = [_]Address{self.config.v1_contracts.ens_registry};
+            // [2] ENS Registry, plus the legacy registry for its whole life: subnames
+            // were never copied to the 2020 registry, which falls back to the legacy
+            // one, so the legacy registry stays live for every node that has not
+            // migrated. One request keeps both registries' logs in chain order, which
+            // the migrated-node check in the handlers depends on.
+            const registry_addrs_all = [_]Address{ self.config.v1_contracts.ens_registry, self.config.v1_contracts.old_ens_registry };
+            const registry_addrs: []const Address = if (self.config.v1_contracts.old_ens_registry.isZero())
+                registry_addrs_all[0..1]
+            else
+                registry_addrs_all[0..];
             requests[2] = .{
                 .from_block = chunk_start,
                 .to_block = chunk_end,
-                .addresses = &ens_registry_addr,
+                .addresses = registry_addrs,
                 .topic0_or = &registry_topics,
             };
 
@@ -411,8 +423,6 @@ pub fn indexAllV1Events(self: *Indexer, protocol: models.Protocol, client: *rpc.
             self.warmBlockTimestampCache(protocol, batch_results);
             const fetch_elapsed = zsys.milliTimestamp() - fetch_timer;
 
-            // Track controller count before processing to detect new controllers
-            const controller_count_before = active_controllers.len;
             var total_events: usize = 0;
 
             // Activate the write buffer for batched DB writes — EXCEPT within the reorg
@@ -437,116 +447,16 @@ pub fn indexAllV1Events(self: *Indexer, protocol: models.Protocol, client: *rpc.
 
             // Process results in required order, dispatching by topic[0]
             const chunk_timer = zsys.milliTimestamp();
-
-            // 1. ETH Controller events (MUST be first - provides labels for Base Registrar)
-            const eth_logs = batch_results[0];
-            total_events += eth_logs.len;
-            for (eth_logs) |log| {
-                if (log.topics.len == 0) continue;
-                self.markEventBlock(protocol, log.block_number);
-                inline for (Indexer.V1_ETH_CONTROLLER_EVENTS) |cfg| {
-                    if (log.topics[0].eql(cfg.event_hash)) {
-                        try cfg.handler(self, protocol, log);
-                        break;
-                    }
-                }
-            }
-            const eth_elapsed = zsys.milliTimestamp() - chunk_timer;
-
-            // 2. Base Registrar events
-            const base_timer = zsys.milliTimestamp();
-            const base_logs = batch_results[1];
-            total_events += base_logs.len;
-            for (base_logs) |log| {
-                if (log.topics.len == 0) continue;
-                self.markEventBlock(protocol, log.block_number);
-                inline for (Indexer.V1_BASE_REGISTRAR_EVENTS) |cfg| {
-                    if (log.topics[0].eql(cfg.event_hash)) {
-                        try cfg.handler(self, protocol, log);
-                        break;
-                    }
-                }
-            }
-            const base_elapsed = zsys.milliTimestamp() - base_timer;
-
-            // 3. ENS Registry events
-            const registry_timer = zsys.milliTimestamp();
-            const registry_logs = batch_results[2];
-            total_events += registry_logs.len;
-            var reg_type_ns = [_]i128{0} ** Indexer.V1_REGISTRY_EVENTS.len;
-            var reg_type_count = [_]usize{0} ** Indexer.V1_REGISTRY_EVENTS.len;
-            self.newowner_phase_ns = [_]i128{0} ** 5;
-            for (registry_logs) |log| {
-                if (log.topics.len == 0) continue;
-                self.markEventBlock(protocol, log.block_number);
-                inline for (Indexer.V1_REGISTRY_EVENTS, 0..) |cfg, type_i| {
-                    if (log.topics[0].eql(cfg.event_hash)) {
-                        const h0 = zsys.nanoTimestamp();
-                        try cfg.handler(self, protocol, log);
-                        reg_type_ns[type_i] += zsys.nanoTimestamp() - h0;
-                        reg_type_count[type_i] += 1;
-                        break;
-                    }
-                }
-            }
-            const registry_elapsed = zsys.milliTimestamp() - registry_timer;
-            // Spike forensics: when the registry group ran hot, name the handler.
-            if (registry_elapsed > 5000) {
-                inline for (Indexer.V1_REGISTRY_EVENTS, 0..) |cfg, type_i| {
-                    if (reg_type_count[type_i] > 0) {
-                        std.log.info("    reg breakdown: {s} {d} events in {d}ms", .{
-                            cfg.name,
-                            reg_type_count[type_i],
-                            @as(i64, @intCast(@divTrunc(reg_type_ns[type_i], std.time.ns_per_ms))),
-                        });
-                    }
-                }
-                const ph = self.newowner_phase_ns;
-                std.log.info("    NewOwner phases: resolve={d}ms parent={d}ms rw={d}ms unknown={d}ms emit={d}ms", .{
-                    @as(i64, @intCast(@divTrunc(ph[0], std.time.ns_per_ms))),
-                    @as(i64, @intCast(@divTrunc(ph[1], std.time.ns_per_ms))),
-                    @as(i64, @intCast(@divTrunc(ph[2], std.time.ns_per_ms))),
-                    @as(i64, @intCast(@divTrunc(ph[3], std.time.ns_per_ms))),
-                    @as(i64, @intCast(@divTrunc(ph[4], std.time.ns_per_ms))),
-                });
-            }
-
-            // 4. Name Wrapper events (if included)
-            var wrapper_count: usize = 0;
-            var wrapper_elapsed: i64 = 0;
-            if (include_name_wrapper) {
-                const wrapper_timer = zsys.milliTimestamp();
-                const wrapper_logs = batch_results[3];
-                wrapper_count = wrapper_logs.len;
-                total_events += wrapper_logs.len;
-                for (wrapper_logs) |log| {
-                    if (log.topics.len == 0) continue;
-                    self.markEventBlock(protocol, log.block_number);
-                    inline for (Indexer.V1_NAME_WRAPPER_EVENTS) |cfg| {
-                        if (log.topics[0].eql(cfg.event_hash)) {
-                            try cfg.handler(self, protocol, log);
-                            break;
-                        }
-                    }
-                }
-                wrapper_elapsed = zsys.milliTimestamp() - wrapper_timer;
-            }
-            try self.applyPendingWrapperRenewals();
-
-            // 5. Reverse Registrar events
             const reverse_idx: usize = if (include_name_wrapper) 4 else 3;
-            const reverse_logs = batch_results[reverse_idx];
-            total_events += reverse_logs.len;
-            for (reverse_logs) |log| {
-                if (log.topics.len == 0) continue;
-                self.markEventBlock(protocol, log.block_number);
-                inline for (Indexer.V1_REVERSE_REGISTRAR_EVENTS) |cfg| {
-                    if (log.topics[0].eql(cfg.event_hash)) {
-                        try cfg.handler(self, protocol, log);
-                        break;
-                    }
-                }
-            }
+            const groups: V1Groups = .{
+                .controller = batch_results[0],
+                .base_registrar = batch_results[1],
+                .registry = batch_results[2],
+                .name_wrapper = if (include_name_wrapper) batch_results[3] else &.{},
+                .reverse_registrar = batch_results[reverse_idx],
+            };
+            const stats = try dispatchV1Groups(self, protocol, groups);
+            total_events += stats.events;
 
             const total_process_elapsed = zsys.milliTimestamp() - chunk_timer;
 
@@ -564,26 +474,26 @@ pub fn indexAllV1Events(self: *Indexer, protocol: models.Protocol, client: *rpc.
                 total_process_elapsed,
                 fetch_elapsed,
                 total_with_flush - total_process_elapsed,
-                eth_logs.len,
-                eth_elapsed,
-                base_logs.len,
-                base_elapsed,
-                registry_logs.len,
-                registry_elapsed,
-                wrapper_count,
-                wrapper_elapsed,
-                reverse_logs.len,
+                groups.controller.len,
+                stats.controller_ms,
+                groups.base_registrar.len,
+                stats.base_registrar_ms,
+                groups.registry.len,
+                stats.registry_ms,
+                groups.name_wrapper.len,
+                stats.name_wrapper_ms,
+                groups.reverse_registrar.len,
                 rb_count,
                 rb_ms,
             });
 
-            // Check if new controllers were added during processing
             var has_new_controller = false;
             if (self.v1_active_controllers == null) {
                 const controllers_after = try self.getOrLoadActiveControllers();
-                if (controllers_after.len > controller_count_before) {
+                if (controllerNotFetched(controller_addrs, controllers_after)) |missing| {
                     has_new_controller = true;
-                    std.log.warn("  New controller discovered! Reprocessing chunk {d}-{d}", .{ chunk_start, chunk_end });
+                    var missing_buf: [42]u8 = undefined;
+                    std.log.warn("  Controller {s} was added inside chunk {d}-{d}; fetching the chunk again to include its logs", .{ missing.toHexBuf(&missing_buf), chunk_start, chunk_end });
                 }
             }
 
@@ -642,169 +552,145 @@ pub fn indexAllV1Events(self: *Indexer, protocol: models.Protocol, client: *rpc.
     }
 }
 
-/// Index pre-migration events: Old ENS Registry only, in a single batched pass.
-/// Old ENS Registry (0x314159...): NewOwner, Transfer, NewResolver, NewTTL
-/// Active from May 2017 (block 3327417) to May 2019 (block ~9380410).
-///
-/// Note: the 2017-2019 Temporary Registrar (auction) contract used to be indexed
-/// here as well. It has been removed (audit finding #8): the auction handlers had
-/// data-corruption bugs and no client consumed the auction tables. The schema
-/// tables (`temp_auctions`, `temp_bids`, `temp_bid_reveals`, `temp_invalidations`)
-/// remain in `schema/008_temporary_registrar.sql` so existing DBs don't error on
-/// startup, but they are no longer populated.
-pub fn indexPreMigrationRegistryEvents(self: *Indexer, protocol: models.Protocol, client: *rpc.Client, from_block: u64, to_block: u64) !void {
-    if (protocol != .v1) return; // Old ENS Registry only exists on mainnet L1
-
-    // V1 Permanent Registrar migration block (from contract config)
-    const v1_migration_block = self.config.v1_contracts.v1_migration_block;
-    if (v1_migration_block == 0) return; // Testnets don't have a pre-migration era
-    if (from_block >= v1_migration_block) return; // No pre-migration events after migration
-
-    // Adjust to_block to not exceed migration block
-    const adjusted_to_block = if (to_block >= v1_migration_block) v1_migration_block - 1 else to_block;
-
-    // Use old ENS registry for pre-migration period (new registry didn't exist yet)
-    const old_registry = self.config.v1_contracts.old_ens_registry;
-
-    // Single contract, batched per event topic
-    const total_event_configs = Indexer.V1_REGISTRY_EVENTS.len;
-
-    const ContractEventPair = struct {
-        address: Address,
-        config: Indexer.RegistryEventConfig,
-    };
-
-    var pairs: [total_event_configs]ContractEventPair = undefined;
-    var idx: usize = 0;
-
-    for (Indexer.V1_REGISTRY_EVENTS) |event_cfg| {
-        pairs[idx] = .{
-            .address = old_registry,
-            .config = event_cfg,
-        };
-        idx += 1;
+/// The first controller that is active after a chunk but was not part of the
+/// chunk's controller fetch, or null when the fetch covered them all. Counting
+/// controllers is not enough: mainnet once removed one controller and added
+/// another ten blocks later, which left the count unchanged. A controller added
+/// and removed within the same chunk is not active afterwards and needs no
+/// refetch; the ETH renewer does exactly that to the NameWrapper on every renewal.
+pub fn controllerNotFetched(fetched: []const Address, active_after: []const Address) ?Address {
+    for (active_after) |controller| {
+        const seen = for (fetched) |f| {
+            if (f.eql(controller)) break true;
+        } else false;
+        if (!seen) return controller;
     }
+    return null;
+}
 
-    // Adaptive chunked indexing (single pass over the block range)
-    const MIN_CHUNK_SIZE: u64 = constants.RpcBatching.min_chunk_size;
-    const MAX_CHUNK_SIZE: u64 = self.config.batch_size;
-    const TARGET_EVENTS_PER_CHUNK: usize = 25000;
+/// One chunk's V1 logs, split by the contract group they were fetched for.
+pub const V1Groups = struct {
+    controller: []rpc.Log,
+    base_registrar: []rpc.Log,
+    registry: []rpc.Log,
+    name_wrapper: []rpc.Log,
+    reverse_registrar: []rpc.Log,
+};
 
-    // Pre-migration era is sparse (~0.01 events/block), start with large chunks
-    var current_chunk_size: u64 = 10000;
-    var events_per_block: f64 = 0.1;
-    var chunk_start = from_block;
+pub const V1GroupStats = struct {
+    events: usize = 0,
+    controller_ms: i64 = 0,
+    base_registrar_ms: i64 = 0,
+    registry_ms: i64 = 0,
+    name_wrapper_ms: i64 = 0,
+};
 
-    while (chunk_start <= adjusted_to_block) {
-        const predicted_chunk_size = blk: {
-            if (events_per_block < 0.1) {
-                break :blk MAX_CHUNK_SIZE;
+/// Dispatch one chunk's V1 logs in dependency order: controllers first (they carry
+/// the labels the registrar handlers look up), then the registrar, the registries,
+/// the NameWrapper (then the renewals queued by wrapped-controller events) and the
+/// reverse registrar. Shared by live indexing and the raw-log replay, which is what
+/// keeps a `--backfill` identical to a live sync. The caller owns the write buffer.
+pub fn dispatchV1Groups(self: *Indexer, protocol: models.Protocol, groups: V1Groups) !V1GroupStats {
+    var stats: V1GroupStats = .{};
+    std.mem.sort(rpc.Log, groups.registry, {}, logChainOrder);
+
+    try raw_replay.capture(self, protocol, groups.controller, .controller);
+    try raw_replay.capture(self, protocol, groups.base_registrar, .base_registrar);
+    try raw_replay.capture(self, protocol, groups.registry, .registry);
+    try raw_replay.capture(self, protocol, groups.name_wrapper, .name_wrapper);
+    try raw_replay.capture(self, protocol, groups.reverse_registrar, .reverse_registrar);
+
+    var timer = zsys.milliTimestamp();
+    for (groups.controller) |log| {
+        if (log.topics.len == 0) continue;
+        self.markEventBlock(protocol, log.block_number);
+        inline for (Indexer.V1_ETH_CONTROLLER_EVENTS) |cfg| {
+            if (log.topics[0].eql(cfg.event_hash)) {
+                try cfg.handler(self, protocol, log);
+                break;
             }
-            const calculated = @as(u64, @intFromFloat(@ceil(@as(f64, @floatFromInt(TARGET_EVENTS_PER_CHUNK)) / events_per_block)));
-            break :blk @min(MAX_CHUNK_SIZE, @max(MIN_CHUNK_SIZE, calculated));
-        };
-        current_chunk_size = predicted_chunk_size;
-
-        var retry_chunk_size = current_chunk_size;
-        const ABSOLUTE_MIN_CHUNK: u64 = 10;
-
-        retry_loop: while (true) {
-            const chunk_end = @min(chunk_start + retry_chunk_size - 1, adjusted_to_block);
-            const blocks_in_chunk = chunk_end - chunk_start + 1;
-
-            std.log.info("Indexing pre-migration events from blocks {d}-{d} (chunk_size={d}, predicted_density={d:.2} events/block)", .{
-                chunk_start,
-                chunk_end,
-                retry_chunk_size,
-                events_per_block,
-            });
-
-            // Build batch requests for all event types across both contracts
-            var batch_requests = try self.allocator.alloc(rpc.Client.BatchGetLogsRequest, total_event_configs);
-            defer self.allocator.free(batch_requests);
-
-            var topics_arrays = try self.allocator.alloc([]const ?Hash, total_event_configs);
-            defer {
-                for (topics_arrays) |topics| {
-                    self.allocator.free(topics);
-                }
-                self.allocator.free(topics_arrays);
-            }
-
-            for (&pairs, 0..) |*pair, i| {
-                var topics = try self.allocator.alloc(?Hash, 1);
-                topics[0] = pair.config.event_hash;
-                topics_arrays[i] = topics;
-
-                batch_requests[i] = .{
-                    .from_block = chunk_start,
-                    .to_block = chunk_end,
-                    .address = pair.address,
-                    .topics = topics,
-                };
-            }
-
-            const batch_results = client.getLogsBatch(batch_requests) catch |err| {
-                if ((err == error.RpcError or err == error.RpcRateLimited or err == error.StreamTooLong) and retry_chunk_size > ABSOLUTE_MIN_CHUNK) {
-                    retry_chunk_size = @max(ABSOLUTE_MIN_CHUNK, retry_chunk_size / 2);
-                    std.log.warn("  🔄 Buffer overflow! Retrying with smaller chunk: {d} blocks", .{retry_chunk_size});
-                    continue :retry_loop;
-                }
-                return err;
-            };
-            defer utils.deinitBatchResults(self.allocator, batch_results);
-            self.warmBlockTimestampCache(protocol, batch_results);
-
-            var total_events: usize = 0;
-            for (&pairs, 0..) |*pair, i| {
-                const logs = batch_results[i];
-                total_events += logs.len;
-
-                if (logs.len > 0) {
-                    const contract_name = "Old ENS Registry";
-                    std.log.info("  Found {d} {s} {s} event{s}", .{
-                        logs.len,
-                        contract_name,
-                        pair.config.name,
-                        if (logs.len == 1) "" else "s",
-                    });
-                }
-
-                for (logs) |log| {
-                    self.markEventBlock(protocol, log.block_number);
-                    try pair.config.handler(self, protocol, log);
-                }
-            }
-
-            // Update density estimate
-            const actual_events_per_block = @as(f64, @floatFromInt(total_events)) / @as(f64, @floatFromInt(blocks_in_chunk));
-            const LEARNING_RATE = 0.3;
-            const old_density = events_per_block;
-            events_per_block = events_per_block * (1.0 - LEARNING_RATE) + actual_events_per_block * LEARNING_RATE;
-
-            const ideal_chunk_size = @as(f64, @floatFromInt(TARGET_EVENTS_PER_CHUNK)) / @max(0.001, events_per_block);
-            const size_ratio = ideal_chunk_size / @as(f64, @floatFromInt(retry_chunk_size));
-            const scale_factor = std.math.pow(f64, size_ratio, 0.5);
-            const next_chunk_size = @min(MAX_CHUNK_SIZE, @max(MIN_CHUNK_SIZE, @as(u64, @intFromFloat(@as(f64, @floatFromInt(retry_chunk_size)) * scale_factor))));
-
-            if (total_events > TARGET_EVENTS_PER_CHUNK * 2) {
-                std.log.info("  ⚠️  High density: {d} events ({d:.2}→{d:.2} events/block), next chunk: {d} blocks", .{
-                    total_events, old_density, events_per_block, next_chunk_size,
-                });
-            } else if (total_events < TARGET_EVENTS_PER_CHUNK / 2) {
-                std.log.info("  ✅ Low density: {d} events ({d:.2}→{d:.2} events/block), next chunk: {d} blocks", .{
-                    total_events, old_density, events_per_block, next_chunk_size,
-                });
-            }
-
-            // Apply learned chunk size for next iteration
-            current_chunk_size = next_chunk_size;
-
-            chunk_start = chunk_end + 1;
-            if (chunk_start <= adjusted_to_block) {
-                zsys.sleep(constants.Timing.rpc_batch_delay_ms * std.time.ns_per_ms);
-            }
-            break :retry_loop;
         }
     }
+    stats.controller_ms = zsys.milliTimestamp() - timer;
+
+    timer = zsys.milliTimestamp();
+    for (groups.base_registrar) |log| {
+        if (log.topics.len == 0) continue;
+        self.markEventBlock(protocol, log.block_number);
+        inline for (Indexer.V1_BASE_REGISTRAR_EVENTS) |cfg| {
+            if (log.topics[0].eql(cfg.event_hash)) {
+                try cfg.handler(self, protocol, log);
+                break;
+            }
+        }
+    }
+    stats.base_registrar_ms = zsys.milliTimestamp() - timer;
+
+    timer = zsys.milliTimestamp();
+    var reg_type_ns = [_]i128{0} ** Indexer.V1_REGISTRY_EVENTS.len;
+    var reg_type_count = [_]usize{0} ** Indexer.V1_REGISTRY_EVENTS.len;
+    self.newowner_phase_ns = [_]i128{0} ** 5;
+    for (groups.registry) |log| {
+        if (log.topics.len == 0) continue;
+        self.markEventBlock(protocol, log.block_number);
+        inline for (Indexer.V1_REGISTRY_EVENTS, 0..) |cfg, type_i| {
+            if (log.topics[0].eql(cfg.event_hash)) {
+                const h0 = zsys.nanoTimestamp();
+                try cfg.handler(self, protocol, log);
+                reg_type_ns[type_i] += zsys.nanoTimestamp() - h0;
+                reg_type_count[type_i] += 1;
+                break;
+            }
+        }
+    }
+    stats.registry_ms = zsys.milliTimestamp() - timer;
+    // Spike forensics: when the registry group ran hot, name the handler.
+    if (stats.registry_ms > 5000) {
+        inline for (Indexer.V1_REGISTRY_EVENTS, 0..) |cfg, type_i| {
+            if (reg_type_count[type_i] > 0) {
+                std.log.info("    reg breakdown: {s} {d} events in {d}ms", .{
+                    cfg.name,
+                    reg_type_count[type_i],
+                    @as(i64, @intCast(@divTrunc(reg_type_ns[type_i], std.time.ns_per_ms))),
+                });
+            }
+        }
+        const ph = self.newowner_phase_ns;
+        std.log.info("    NewOwner phases: resolve={d}ms parent={d}ms rw={d}ms unknown={d}ms emit={d}ms", .{
+            @as(i64, @intCast(@divTrunc(ph[0], std.time.ns_per_ms))),
+            @as(i64, @intCast(@divTrunc(ph[1], std.time.ns_per_ms))),
+            @as(i64, @intCast(@divTrunc(ph[2], std.time.ns_per_ms))),
+            @as(i64, @intCast(@divTrunc(ph[3], std.time.ns_per_ms))),
+            @as(i64, @intCast(@divTrunc(ph[4], std.time.ns_per_ms))),
+        });
+    }
+
+    timer = zsys.milliTimestamp();
+    for (groups.name_wrapper) |log| {
+        if (log.topics.len == 0) continue;
+        self.markEventBlock(protocol, log.block_number);
+        inline for (Indexer.V1_NAME_WRAPPER_EVENTS) |cfg| {
+            if (log.topics[0].eql(cfg.event_hash)) {
+                try cfg.handler(self, protocol, log);
+                break;
+            }
+        }
+    }
+    stats.name_wrapper_ms = zsys.milliTimestamp() - timer;
+    try self.applyPendingWrapperRenewals();
+
+    for (groups.reverse_registrar) |log| {
+        if (log.topics.len == 0) continue;
+        self.markEventBlock(protocol, log.block_number);
+        inline for (Indexer.V1_REVERSE_REGISTRAR_EVENTS) |cfg| {
+            if (log.topics[0].eql(cfg.event_hash)) {
+                try cfg.handler(self, protocol, log);
+                break;
+            }
+        }
+    }
+
+    stats.events = groups.controller.len + groups.base_registrar.len + groups.registry.len +
+        groups.name_wrapper.len + groups.reverse_registrar.len;
+    return stats;
 }

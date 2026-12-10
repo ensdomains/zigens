@@ -255,7 +255,7 @@ pub fn insertNamesBatch(db: *Database, names_slice: []const models.Name) !void {
 /// No-op when no row exists for `namehash`.
 pub fn updateNameIsLegacy(db: *Database, namehash: Hash, is_legacy: bool) !void {
     try db.namesBarrier();
-    try reorg_undo.captureWhere(db, "names", "U", "namehash = ?", .{namehash});
+    try reorg_undo.captureWhere(db, "names", "U", "namehash = ? AND protocol = 'v1'", .{namehash});
     var q = try Query.initCached(db, "UPDATE names SET is_legacy = ?, updated_at = ? WHERE namehash = ? AND protocol = 'v1'");
     defer q.deinit();
     try q.bindInt(if (is_legacy) 1 else 0);
@@ -268,7 +268,7 @@ pub fn updateNameIsLegacy(db: *Database, namehash: Hash, is_legacy: bool) !void 
 /// Update name expiry (for renewals)
 pub fn updateNameExpiry(db: *Database, namehash: Hash, expiry: u64) !void {
     try db.namesBarrier();
-    try reorg_undo.captureWhere(db, "names", "U", "namehash = ?", .{namehash});
+    try reorg_undo.captureWhere(db, "names", "U", "namehash = ? AND protocol = 'v2'", .{namehash});
     var q = try Query.initCached(db, "UPDATE names SET expiry = ?, updated_at = ? WHERE namehash = ? AND protocol = 'v2'");
     defer q.deinit();
 
@@ -331,7 +331,7 @@ pub fn updateNameOwner(db: *Database, protocol: models.Protocol, namehash: Hash,
 /// "no longer ownable on V1").
 pub fn markNameMigrated(db: *Database, namehash: Hash, controller: Address) !void {
     try db.namesBarrier();
-    try reorg_undo.captureWhere(db, "names", "U", "namehash = ?", .{namehash});
+    try reorg_undo.captureWhere(db, "names", "U", "namehash = ? AND protocol = 'v1'", .{namehash});
     var q = try Query.initCached(db, "UPDATE names SET owner = ?, migrated = 1, updated_at = ? WHERE namehash = ? AND protocol = 'v1'");
     defer q.deinit();
 
@@ -368,7 +368,7 @@ pub fn updateNameResolver(db: *Database, protocol: models.Protocol, namehash: Ha
 /// doesn't exist.
 pub fn updateResolvedAddressToNull(db: *Database, namehash: Hash) !void {
     try db.namesBarrier();
-    try reorg_undo.captureWhere(db, "names", "U", "namehash = ?", .{namehash});
+    try reorg_undo.captureWhere(db, "names", "U", "namehash = ? AND protocol = 'v1'", .{namehash});
     var q = try Query.initCached(db, "UPDATE names SET resolved_address = NULL, updated_at = ? WHERE namehash = ? AND protocol = 'v1'");
     defer q.deinit();
 
@@ -385,7 +385,7 @@ pub fn updateResolvedAddressToNull(db: *Database, namehash: Hash) !void {
 /// sentinel like expiry does.
 pub fn updateNameTTL(db: *Database, namehash: Hash, ttl: u64) !void {
     try db.namesBarrier();
-    try reorg_undo.captureWhere(db, "names", "U", "namehash = ?", .{namehash});
+    try reorg_undo.captureWhere(db, "names", "U", "namehash = ? AND protocol = 'v1'", .{namehash});
     var q = try Query.initCached(db, "UPDATE names SET ttl = ?, updated_at = ? WHERE namehash = ? AND protocol = 'v1'");
     defer q.deinit();
 
@@ -513,7 +513,7 @@ pub fn updateNameTokenIdByNamehash(db: *Database, namehash: Hash, new_token_id: 
     const token_id_utils = @import("../types/token_id.zig");
     const token_version = token_id_utils.getTokenVersion(new_token_id);
 
-    try reorg_undo.captureWhere(db, "names", "U", "namehash = ?", .{namehash});
+    try reorg_undo.captureWhere(db, "names", "U", "namehash = ? AND protocol = 'v2'", .{namehash});
     var q = try Query.initCached(db, "UPDATE names SET token_id = ?, token_version = ?, updated_at = ? WHERE namehash = ? AND protocol = 'v2'");
     defer q.deinit();
 
@@ -531,7 +531,7 @@ pub fn updateNameTokenIdByNamehash(db: *Database, namehash: Hash, new_token_id: 
 /// Update wrapper state for a name
 pub fn updateNameWrapperState(db: *Database, namehash: Hash, fuses: u32, expiry: u64) !void {
     try db.namesBarrier();
-    try reorg_undo.captureWhere(db, "names", "U", "namehash = ?", .{namehash});
+    try reorg_undo.captureWhere(db, "names", "U", "namehash = ? AND protocol = 'v1'", .{namehash});
     var q = try Query.initCached(db,
         \\UPDATE names SET is_wrapped = 1, wrapper_fuses = ?, wrapper_expiry = ?,
         \\updated_at = ? WHERE namehash = ? AND protocol = 'v1'
@@ -557,7 +557,7 @@ pub fn updateNameWrapperState(db: *Database, namehash: Hash, fuses: u32, expiry:
 /// expiry remains canonical).
 pub fn clearNameExpiry(db: *Database, namehash: Hash) !void {
     try db.namesBarrier();
-    try reorg_undo.captureWhere(db, "names", "U", "namehash = ?", .{namehash});
+    try reorg_undo.captureWhere(db, "names", "U", "namehash = ? AND protocol = 'v1'", .{namehash});
     var q = try Query.initCached(db,
         \\UPDATE names SET expiry = NULL, updated_at = ? WHERE namehash = ? AND protocol = 'v1'
     );
@@ -572,7 +572,7 @@ pub fn clearNameExpiry(db: *Database, namehash: Hash) !void {
 /// Clear wrapper state for a name (unwrap)
 pub fn updateNameUnwrapperState(db: *Database, namehash: Hash) !void {
     try db.namesBarrier();
-    try reorg_undo.captureWhere(db, "names", "U", "namehash = ?", .{namehash});
+    try reorg_undo.captureWhere(db, "names", "U", "namehash = ? AND protocol = 'v1'", .{namehash});
     // Re-base .eth 2LD expiry to the bare registrar value on unwrap: while
     // wrapped, names.expiry may hold the grace-inclusive wrapper value (PCC
     // mirror / updateV1RenewalExpiry). The unwrapped read path re-adds the 90d
@@ -605,7 +605,7 @@ pub fn updateNameUnwrapperState(db: *Database, namehash: Hash) !void {
 /// Update wrapper fuses only
 pub fn updateNameWrapperFuses(db: *Database, namehash: Hash, fuses: u32) !void {
     try db.namesBarrier();
-    try reorg_undo.captureWhere(db, "names", "U", "namehash = ?", .{namehash});
+    try reorg_undo.captureWhere(db, "names", "U", "namehash = ? AND protocol = 'v1'", .{namehash});
     var q = try Query.initCached(db,
         \\UPDATE names SET wrapper_fuses = ?, updated_at = ? WHERE namehash = ? AND protocol = 'v1'
     );
@@ -624,7 +624,7 @@ pub fn updateNameWrapperFuses(db: *Database, namehash: Hash, fuses: u32) !void {
 /// Update wrapper expiry only
 pub fn updateNameWrapperExpiry(db: *Database, namehash: Hash, expiry: u64) !void {
     try db.namesBarrier();
-    try reorg_undo.captureWhere(db, "names", "U", "namehash = ?", .{namehash});
+    try reorg_undo.captureWhere(db, "names", "U", "namehash = ? AND protocol = 'v1'", .{namehash});
     var q = try Query.initCached(db,
         \\UPDATE names SET wrapper_expiry = ?, updated_at = ? WHERE namehash = ? AND protocol = 'v1'
     );
@@ -673,12 +673,12 @@ pub fn updateV1WrapperRenewal(db: *Database, namehash: Hash, wrapper_expiry: u64
 /// will simply skip the mirror until the Registry row materializes.
 pub fn updateDomainExpiryIfGreater(db: *Database, namehash: Hash, new_expiry: i64) !void {
     try db.namesBarrier();
-    try reorg_undo.captureWhere(db, "names", "U", "namehash = ?", .{namehash});
+    try reorg_undo.captureWhere(db, "names", "U", "namehash = ? AND protocol = 'v1'", .{namehash});
     const sql = try std.fmt.allocPrint(db.allocator,
         \\UPDATE names
         \\SET expiry = {s}(COALESCE(expiry, 0), ?),
         \\    updated_at = ?
-        \\WHERE namehash = ?
+        \\WHERE namehash = ? AND protocol = 'v1'
     , .{db.dialect().scalar_max}); // MAX (SQLite) / GREATEST (Postgres); args non-null via COALESCE
     defer db.allocator.free(sql);
     var q = try Query.initCached(db, sql);
@@ -712,12 +712,13 @@ pub fn updateDomainExpiryIfGreater(db: *Database, namehash: Hash, new_expiry: i6
 pub fn materializePccDomainExpiry(db: *Database) !u32 {
     try db.namesBarrier();
     const PARENT_CANNOT_CONTROL: i64 = 0x10000;
-    try reorg_undo.captureWhere(db, "names", "U", "is_wrapped = 1 AND wrapper_expiry IS NOT NULL AND wrapper_fuses IS NOT NULL AND wrapper_fuses != '' AND (CAST(wrapper_fuses AS BIGINT) & ?) != 0 AND wrapper_expiry > COALESCE(expiry, 0)", .{PARENT_CANNOT_CONTROL});
+    try reorg_undo.captureWhere(db, "names", "U", "protocol = 'v1' AND is_wrapped = 1 AND wrapper_expiry IS NOT NULL AND wrapper_fuses IS NOT NULL AND wrapper_fuses != '' AND (CAST(wrapper_fuses AS BIGINT) & ?) != 0 AND wrapper_expiry > COALESCE(expiry, 0)", .{PARENT_CANNOT_CONTROL});
     var q = try Query.init(db,
         \\UPDATE names
         \\SET expiry = wrapper_expiry,
         \\    updated_at = ?
-        \\WHERE is_wrapped = 1
+        \\WHERE protocol = 'v1'
+        \\  AND is_wrapped = 1
         \\  AND wrapper_expiry IS NOT NULL
         \\  AND wrapper_fuses IS NOT NULL
         \\  AND wrapper_fuses != ''
@@ -758,10 +759,10 @@ pub fn updateNameLabel(database: *Database, protocol: models.Protocol, namehash:
 /// Update creation date if the new block is earlier (for backfill scenarios)
 pub fn updateNameCreationDateIfEarlier(db: *Database, namehash: Hash, block_number: u64, created_at: i64) !void {
     try db.namesBarrier();
-    try reorg_undo.captureWhere(db, "names", "U", "namehash = ? AND created_block > ?", .{ namehash, block_number });
+    try reorg_undo.captureWhere(db, "names", "U", "namehash = ? AND protocol = 'v1' AND created_block > ?", .{ namehash, block_number });
     var q = try Query.initCached(db,
         \\UPDATE names SET created_block = ?, created_at = ?
-        \\WHERE namehash = ? AND created_block > ?
+        \\WHERE namehash = ? AND protocol = 'v1' AND created_block > ?
     );
     defer q.deinit();
 

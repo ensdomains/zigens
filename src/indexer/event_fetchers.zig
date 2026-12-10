@@ -13,6 +13,7 @@ const Address = @import("../types/address.zig").Address;
 const Indexer = @import("indexer.zig").Indexer;
 const utils = @import("utils.zig");
 const discovery_backfill = @import("discovery_backfill.zig");
+const raw_replay = @import("v1/raw_replay.zig");
 
 pub fn indexSubregistryEvents(self: *Indexer, protocol: models.Protocol, client: *rpc.Client, from_block: u64, to_block: u64) !void {
     // Get the main registry address to exclude it
@@ -462,25 +463,33 @@ pub fn indexLabelStoreEvents(self: *Indexer, protocol: models.Protocol, client: 
     );
 }
 
-fn processResolverChunk(
+/// Dispatch resolver logs. `known_resolver_set` filters a topic-only fetch down to
+/// the resolvers we track; the raw-log replay passes null (it only stored those).
+pub fn processResolverChunk(
     self: *Indexer,
     protocol: models.Protocol,
     logs: []rpc.Log,
-    known_resolver_set: *const std.AutoHashMap([20]u8, void),
+    known_resolver_set: ?*const std.AutoHashMap([20]u8, void),
     processed_count: *usize,
     skipped_count: *usize,
     type_ns: *[Indexer.RESOLVER_EVENTS.len]i128,
     type_count: *[Indexer.RESOLVER_EVENTS.len]usize,
 ) !void {
+    var accepted: std.ArrayList(rpc.Log) = .empty;
+    defer accepted.deinit(self.allocator);
     for (logs) |log| {
         if (log.topics.len == 0) continue;
-
-        // Filter: only process events from known resolvers
-        if (!known_resolver_set.contains(log.address.bytes)) {
-            skipped_count.* += 1;
-            continue;
+        if (known_resolver_set) |known| {
+            if (!known.contains(log.address.bytes)) {
+                skipped_count.* += 1;
+                continue;
+            }
         }
+        try accepted.append(self.allocator, log);
+    }
+    try raw_replay.capture(self, protocol, accepted.items, .resolver);
 
+    for (accepted.items) |log| {
         const event_sig = log.topics[0];
         const resolver = log.address;
 

@@ -698,8 +698,8 @@ fn decodeTextValue(a: std.mem.Allocator, oid: i32, bytes: []const u8) !MatValue 
 
 /// bytea in TEXT format is the hex escape `\x<pairs>`; decode it to the raw bytes the
 /// binary format used to deliver, so a caller reading a bytea column sees its content and
-/// not the escape sequence. The generated schema has no bytea column today — this keeps
-/// adding one from silently changing what columnText returns. Anything that is not a
+/// not the escape sequence (`raw_logs.topics` and `raw_logs.data` are the bytea columns;
+/// `columnBlob` reads them through the same path). Anything that is not a
 /// well-formed hex escape is passed through verbatim (PG's older `escape` output format,
 /// which a server could be configured for).
 fn decodeBytea(a: std.mem.Allocator, bytes: []const u8) !MatValue {
@@ -887,6 +887,28 @@ fn pushParam(self: *PgStmt, bytes: []const u8) bool {
 fn bindText(ctx: *anyopaque, idx: c_int, ptr: [*]const u8, len: usize) bool {
     _ = idx; // parameters are positional, in bind order
     return pushParam(asStmt(ctx), ptr[0..len]);
+}
+
+/// bytea in TEXT format is the hex escape `\x<pairs>`, the inverse of decodeBytea.
+fn bindBlob(ctx: *anyopaque, idx: c_int, ptr: [*]const u8, len: usize) bool {
+    _ = idx;
+    const self = asStmt(ctx);
+    const digits = "0123456789abcdef";
+    const start = self.param_bytes.items.len;
+    self.param_bytes.ensureUnusedCapacity(self.allocator, 2 + len * 2) catch |err| {
+        recordErr(self, "bind: {}", .{err});
+        return false;
+    };
+    self.param_bytes.appendSliceAssumeCapacity("\\x");
+    for (ptr[0..len]) |b| {
+        self.param_bytes.appendAssumeCapacity(digits[b >> 4]);
+        self.param_bytes.appendAssumeCapacity(digits[b & 0x0f]);
+    }
+    self.param_lens.append(self.allocator, @intCast(self.param_bytes.items.len - start)) catch |err| {
+        recordErr(self, "bind: {}", .{err});
+        return false;
+    };
+    return true;
 }
 
 fn bindInt64(ctx: *anyopaque, idx: c_int, value: i64) bool {
@@ -1118,6 +1140,7 @@ fn finalize(ctx: *anyopaque) void {
 pub const stmt_vtable = backend.StmtVTable{
     .bindText = bindText,
     .bindTextBorrowed = bindText,
+    .bindBlob = bindBlob,
     .bindInt64 = bindInt64,
     .bindInt = bindInt,
     .bindNull = bindNull,
@@ -1126,6 +1149,7 @@ pub const stmt_vtable = backend.StmtVTable{
     .changes = changes,
     .columnIsNull = columnIsNull,
     .columnText = columnText,
+    .columnBlob = columnText,
     .columnInt64 = columnInt64,
     .columnInt = columnInt,
     .lastError = lastError,

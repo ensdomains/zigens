@@ -592,6 +592,7 @@ pub const Database = struct {
     pub const probeLiveness = sync.probeLiveness;
     pub const ensureSyncPathIndexes = schema.ensureSyncPathIndexes;
     pub const migrate = schema.migrate;
+    pub const ensureRootName = schema.ensureRootName;
     pub const loadSchemaFiles = schema.loadSchemaFiles;
     pub const registerSubregistry = sync.registerSubregistry;
     pub const registerSubregistriesBatch = sync.registerSubregistriesBatch;
@@ -672,6 +673,7 @@ pub const Database = struct {
     // Registry entries module — on-chain Entry mirror & reachability cascade
     pub const upsertRegistryEntrySubregistry = registry_entries.upsertSubregistry;
     pub const getRegistryEntrySubregistry = registry_entries.getSubregistry;
+    pub const pruneEthRegistrySubregistries = registry_entries.pruneEthRegistrySubregistries;
     pub const getRegistryEntryLiveParents = registry_entries.getLiveParents;
     pub const collectSubregistrySubtree = registry_entries.collectSubtreeRooted;
     pub const isRegistryReachable = registry_entries.isRegistryReachable;

@@ -181,7 +181,12 @@ pub fn main(init: std.process.Init) !void {
     if (args.backfill) {
         std.log.info("Running in --backfill mode: rebuilding names + records + roles + registrations from stored events (V1 then V2)", .{});
         try idx.clearReplayStatus();
-        try idx.replayEventsToRebuildNames();
+        // V1 refuses before clearing anything when raw_logs cannot rebuild it; V2 does
+        // not depend on raw_logs, so its rebuild still runs.
+        idx.replayEventsToRebuildNames() catch |err| switch (err) {
+            error.RawLogCacheDisabled, error.RawLogCacheEmpty, error.RawLogCacheIncomplete => std.log.warn("V1 left as it is ({}); rebuilding V2 only", .{err}),
+            else => return err,
+        };
         try idx.replayV2NamesCore();
         try idx.replayV2RecordsCore();
         try idx.replayV2EacRolesCore();

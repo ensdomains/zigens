@@ -210,6 +210,8 @@ pub const StmtVTable = struct {
     /// The driver MAY keep the pointer instead of copying, so the value must
     /// stay valid until the statement's last `step`/`exec`.
     bindTextBorrowed: *const fn (ctx: *anyopaque, idx: c_int, ptr: [*]const u8, len: usize) bool,
+    /// Binary value for a BLOB/bytea column; the driver copies it before returning.
+    bindBlob: *const fn (ctx: *anyopaque, idx: c_int, ptr: [*]const u8, len: usize) bool,
     bindInt64: *const fn (ctx: *anyopaque, idx: c_int, value: i64) bool,
     bindInt: *const fn (ctx: *anyopaque, idx: c_int, value: i32) bool,
     bindNull: *const fn (ctx: *anyopaque, idx: c_int) bool,
@@ -218,6 +220,8 @@ pub const StmtVTable = struct {
     changes: *const fn (ctx: *anyopaque) u32,
     columnIsNull: *const fn (ctx: *anyopaque, col: c_int) bool,
     columnText: *const fn (ctx: *anyopaque, col: c_int) ?[]const u8,
+    /// Raw bytes of a BLOB/bytea column, borrowed like `columnText`.
+    columnBlob: *const fn (ctx: *anyopaque, col: c_int) ?[]const u8,
     columnInt64: *const fn (ctx: *anyopaque, col: c_int) i64,
     columnInt: *const fn (ctx: *anyopaque, col: c_int) i32,
     lastError: *const fn (ctx: *anyopaque) [:0]const u8,
@@ -303,6 +307,14 @@ pub const Statement = struct {
         if (!std.unicode.utf8ValidateSlice(value)) return self.bindText(value);
         if (!self.vtable.bindTextBorrowed(self.ctx, self.param_idx, value.ptr, value.len)) {
             std.log.err("Failed to bind static text parameter: {s}", .{self.vtable.lastError(self.ctx)});
+            return error.BindFailed;
+        }
+        self.param_idx += 1;
+    }
+
+    pub fn bindBlob(self: *Statement, value: []const u8) !void {
+        if (!self.vtable.bindBlob(self.ctx, self.param_idx, value.ptr, value.len)) {
+            std.log.err("Failed to bind blob parameter: {s}", .{self.vtable.lastError(self.ctx)});
             return error.BindFailed;
         }
         self.param_idx += 1;
@@ -405,6 +417,11 @@ pub const Statement = struct {
     /// Borrowed slice valid only until the next step()/reset()/deinit().
     pub fn getTextSlice(self: *Statement, col: usize) ?[]const u8 {
         return self.vtable.columnText(self.ctx, @intCast(col));
+    }
+
+    /// Borrowed bytes of a BLOB column, valid only until the next step()/reset()/deinit().
+    pub fn getBlobSlice(self: *Statement, col: usize) ?[]const u8 {
+        return self.vtable.columnBlob(self.ctx, @intCast(col));
     }
 
     pub fn getInt64(self: *Statement, col: usize) i64 {

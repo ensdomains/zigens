@@ -96,6 +96,15 @@ pub const Indexer = struct {
     /// happened — a caught-up restart (gap below SYNC_INDEX_MIN_GAP_BLOCKS)
     /// keeps its indexes and skips the whole cycle.
     sync_indexes_dropped: bool = false,
+    /// Whether this process started with a bulk-sized gap (bulk-mode buffering,
+    /// so the one-shot completion heals have work to do). Usually equal to
+    /// `sync_indexes_dropped`, but a single-protocol indexer sharing its
+    /// database with a live protocol keeps the shared indexes while still
+    /// bulk-syncing.
+    bulk_sync: bool = false,
+    /// Set while `--backfill` re-dispatches raw_logs, so the replayed logs are not
+    /// captured a second time.
+    replaying_raw_logs: bool = false,
     rainbow_probe_ns: u64 = 0,
     // Cached V1 token_id → label mappings (populated on miss from DB)
     v1_label_cache: std.StringHashMap([]const u8),
@@ -469,6 +478,17 @@ pub const Indexer = struct {
         return self.config.v2_contracts.eth_registry;
     }
 
+    /// The subregistry an entry of `parent_registry` is indexed as pointing at: `subregistry`,
+    /// or zero when it is an ETH registry that parent may not adopt (see
+    /// `contracts.isEthRegistrySubregistry`).
+    pub fn adoptableSubregistry(self: *Indexer, parent_registry: Address, subregistry: Address) Address {
+        if (!contract_defs.isEthRegistrySubregistry(self.config.v2_contracts, parent_registry, subregistry)) return subregistry;
+        var parent_buf: [42]u8 = undefined;
+        var sub_buf: [42]u8 = undefined;
+        std.log.warn("registry {s} points an entry at ETH registry {s}; indexing it as unset", .{ parent_registry.toHexBuf(&parent_buf), subregistry.toHexBuf(&sub_buf) });
+        return Address.zero;
+    }
+
     /// Migration kind: which V1→V2 controller (if any) handled the transfer.
     /// Locked vs unlocked matters: locked migrations preserve wrapper fuses;
     /// unlocked do not. Callers must distinguish to populate `wrapper_fuses` /
@@ -510,11 +530,11 @@ pub const Indexer = struct {
     pub const indexV1EventsChunked = v1_indexing.indexV1EventsChunked;
     pub const indexAllV1Events = v1_indexing.indexAllV1Events;
     pub const v1EraStart = sync_driver.v1EraStart;
-    pub const indexPreMigrationRegistryEvents = v1_indexing.indexPreMigrationRegistryEvents;
 
     // Persistence chokepoints — implementations in persistence.zig.
     pub const insertEventAndNotify = persistence.insertEventAndNotify;
     pub const seedV2Registries = persistence.seedV2Registries;
+    pub const pruneEthRegistrySubregistries = persistence.pruneEthRegistrySubregistries;
 
     // Sync driver + run loop — implementations in sync_driver.zig.
     pub const start = sync_driver.start;
@@ -640,6 +660,7 @@ pub const Indexer = struct {
     pub const backfillPreMigrationNames = backfill_mod.backfillPreMigrationNames;
     pub const backfillUnknownLabels = backfill_mod.backfillUnknownLabels;
     pub const backfillMissingEth2LDNames = backfill_mod.backfillMissingEth2LDNames;
+    pub const relinkMigratedV2Names = backfill_mod.relinkMigratedV2Names;
 
     // Shared utility functions (extracted to utils.zig)
     pub const emitEvent = utils.emitEvent;

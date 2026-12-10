@@ -80,6 +80,23 @@ full surface. The ones that matter first:
 Whichever you pick, the data is equivalent — the rebuild command produces
 identical projections on both.
 
+## Sharing one database between V1 and V2
+
+`ensv2-indexer-v1` and `ensv2-indexer-v2` can run as separate processes against
+the same database, so adding V1 to an existing V2 deployment does not need a
+second one. Rows are kept apart by their `protocol` column, and each process
+only writes its own. Two things are different from a single-protocol database:
+
+- A bulk sync keeps the shared indexes when the other protocol already has
+  sync state in the database, so the live protocol's API stays fast. The
+  catch-up is slower than on an empty database.
+- V2 migrations indexed before V1 has caught up get their V1 link
+  (`v1_label_hash`, and the fuses of a locked migration) when the V1 indexer
+  finishes its initial sync.
+
+`--from-block` on a single-protocol binary rewinds only that protocol.
+`--from-block --clean` on the combined `ensv2-indexer` deletes data for both.
+
 ## Network notes
 
 - **Sepolia** and **mainnet** both index ENS V1 and V2. Mainnet V2 indexing
