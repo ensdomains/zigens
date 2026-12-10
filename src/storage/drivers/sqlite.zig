@@ -48,6 +48,14 @@ fn bindTextBorrowed(ctx: *anyopaque, idx: c_int, ptr: [*]const u8, len: usize) b
     return c.sqlite3_bind_text(asStmt(ctx), idx, ptr, @intCast(len), c.SQLITE_STATIC) == c.SQLITE_OK;
 }
 
+extern "c" fn sqlite3_bind_blob64(stmt: *c.sqlite3_stmt, idx: c_int, ptr: ?*const anyopaque, len: u64, destructor: usize) c_int;
+
+fn bindBlob(ctx: *anyopaque, idx: c_int, ptr: [*]const u8, len: usize) bool {
+    // A NULL pointer binds SQL NULL, so an empty slice goes through zeroblob instead.
+    if (len == 0) return c.sqlite3_bind_zeroblob(asStmt(ctx), idx, 0) == c.SQLITE_OK;
+    return sqlite3_bind_blob64(asStmt(ctx), idx, ptr, len, SQLITE_TRANSIENT) == c.SQLITE_OK;
+}
+
 fn bindInt64(ctx: *anyopaque, idx: c_int, value: i64) bool {
     return c.sqlite3_bind_int64(asStmt(ctx), idx, value) == c.SQLITE_OK;
 }
@@ -89,6 +97,15 @@ fn columnText(ctx: *anyopaque, col: c_int) ?[]const u8 {
     return text_ptr[0..@intCast(len)];
 }
 
+fn columnBlob(ctx: *anyopaque, col: c_int) ?[]const u8 {
+    const stmt = asStmt(ctx);
+    if (c.sqlite3_column_type(stmt, col) == c.SQLITE_NULL) return null;
+    const ptr: ?[*]const u8 = @ptrCast(c.sqlite3_column_blob(stmt, col));
+    const len: usize = @intCast(c.sqlite3_column_bytes(stmt, col));
+    if (ptr == null or len == 0) return &[_]u8{};
+    return ptr.?[0..len];
+}
+
 fn columnInt64(ctx: *anyopaque, col: c_int) i64 {
     return c.sqlite3_column_int64(asStmt(ctx), col);
 }
@@ -113,6 +130,7 @@ fn stmtFinalize(ctx: *anyopaque) void {
 pub const stmt_vtable = backend.StmtVTable{
     .bindText = bindText,
     .bindTextBorrowed = bindTextBorrowed,
+    .bindBlob = bindBlob,
     .bindInt64 = bindInt64,
     .bindInt = bindInt,
     .bindNull = bindNull,
@@ -121,6 +139,7 @@ pub const stmt_vtable = backend.StmtVTable{
     .changes = stmtChanges,
     .columnIsNull = columnIsNull,
     .columnText = columnText,
+    .columnBlob = columnBlob,
     .columnInt64 = columnInt64,
     .columnInt = columnInt,
     .lastError = stmtLastError,

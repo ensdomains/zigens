@@ -43,6 +43,7 @@ pub const reorg_rollback_by_block_number = [_][]const u8{
     "resolver_links",
     "resolver_datas",
     "resolver_kinds",
+    "raw_logs",
 };
 
 /// Deleted by `(protocol, created_block > N)`.
@@ -72,6 +73,7 @@ const reorg_capture_waived = [_][]const u8{
     "block_hashes", // append-only block-hash chain (insert + retention-prune only)
     "name_history", // append-only change log (INSERT only; no in-place mutation)
     "resolvers", // resolver entity table: insert-only (set_block, INSERT OR IGNORE keeps first); attribute records live in the PROTECTED resolver_* tables
+    "raw_logs", // fetched logs as received: insert-only, never updated
 };
 
 fn reorgCovered(comptime name: []const u8) bool {
@@ -687,6 +689,7 @@ pub fn deleteDataAfterBlock(db: *Database, block_number: u64) !void {
         .{ .name = "resolver_dns_records", .block_col = "block_number" },
         .{ .name = "resolver_dns_zonehashes", .block_col = "block_number" },
         .{ .name = "resolver_authorisations", .block_col = "block_number" },
+        .{ .name = "raw_logs", .block_col = "block_number" },
     };
 
     // Begin transaction for atomic cleanup. The Tx guard rolls back on any
