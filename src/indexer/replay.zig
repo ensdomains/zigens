@@ -880,7 +880,7 @@ fn replayV2SubregistryPointer(self: *Indexer, q: *Query, clear: bool) !void {
     const new_subregistry = if (clear)
         Address.zero
     else
-        (Address.fromHex(jsonString(data, "subregistry") orelse return) catch return);
+        self.adoptableSubregistry(registry, Address.fromHex(jsonString(data, "subregistry") orelse return) catch return);
     const block_number: u64 = @intCast(q.getInt64(V2_BLOCK_NUMBER));
     const ts = q.getInt64(V2_TIMESTAMP);
 
