@@ -13,6 +13,7 @@ const Address = @import("../types/address.zig").Address;
 const ens_normalize = @import("../utils/ens_normalize.zig");
 const json_utils = @import("../utils/json.zig");
 const Indexer = @import("indexer.zig").Indexer;
+const contract_defs = @import("../contracts.zig");
 
 /// The events table carries expression indexes over json_extract(data, ...), so
 /// SQLite (and the PG jsonb cast) evaluates the payload on every INSERT — one
@@ -110,6 +111,22 @@ pub fn seedV2Registries(self: *Indexer) !void {
         .created_block = deploy_block,
         .created_at = 0,
     });
+}
+
+/// Drop the edges a database indexed before entries pointing at an ETH registry were treated
+/// as unset (see `Indexer.adoptableSubregistry`), so the alias pass stops deriving every .eth
+/// name under them.
+pub fn pruneEthRegistrySubregistries(self: *Indexer) !void {
+    var buf: [4]contract_defs.EthRegistryTarget = undefined;
+    const pruned = try self.database.pruneEthRegistrySubregistries(.v2, contract_defs.ethRegistryTargets(self.config.v2_contracts, &buf));
+    if (pruned.any()) {
+        std.log.warn("pruned ETH registry subregistry pointers: {d} entry(ies) cleared, {d} registry row(s), {d} alias work item(s), {d} alias row(s) deleted", .{
+            pruned.entries_cleared,
+            pruned.registries_deleted,
+            pruned.alias_work_deleted,
+            pruned.aliases_deleted,
+        });
+    }
 }
 
 pub fn insertName(self: *Indexer, name: models.Name) !void {

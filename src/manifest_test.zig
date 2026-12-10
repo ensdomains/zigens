@@ -144,3 +144,24 @@ test {
     // files' tests), so they never executed — this lane is the config-as-data home.
     _ = @import("config.zig");
 }
+
+test "only the root may point a V2 entry at the ETH registry, and nothing at a V1 one" {
+    const c = try contracts.getContractAddresses(.mainnet);
+    const user_registry = try Address.fromHex("0xf0b6d5fe5caef893a11e2494142ecf005faa5ad3");
+
+    try testing.expect(!contracts.isEthRegistrySubregistry(c, c.root_registry, c.eth_registry));
+    try testing.expect(contracts.isEthRegistrySubregistry(c, user_registry, c.eth_registry));
+    try testing.expect(contracts.isEthRegistrySubregistry(c, c.eth_registry, c.eth_registry));
+    for ([_]Address{ c.base_registrar, c.ens_registry, c.old_ens_registry }) |v1| {
+        try testing.expect(contracts.isEthRegistrySubregistry(c, user_registry, v1));
+        try testing.expect(contracts.isEthRegistrySubregistry(c, c.root_registry, v1));
+    }
+    try testing.expect(!contracts.isEthRegistrySubregistry(c, c.eth_registry, user_registry));
+    try testing.expect(!contracts.isEthRegistrySubregistry(c, user_registry, Address.zero));
+
+    var disabled = c;
+    disabled.old_ens_registry = Address.zero;
+    var buf: [4]contracts.EthRegistryTarget = undefined;
+    try testing.expectEqual(@as(usize, 3), contracts.ethRegistryTargets(disabled, &buf).len);
+    try testing.expect(!contracts.isEthRegistrySubregistry(disabled, user_registry, Address.zero));
+}

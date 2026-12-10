@@ -478,6 +478,17 @@ pub const Indexer = struct {
         return self.config.v2_contracts.eth_registry;
     }
 
+    /// The subregistry an entry of `parent_registry` is indexed as pointing at: `subregistry`,
+    /// or zero when it is an ETH registry that parent may not adopt (see
+    /// `contracts.isEthRegistrySubregistry`).
+    pub fn adoptableSubregistry(self: *Indexer, parent_registry: Address, subregistry: Address) Address {
+        if (!contract_defs.isEthRegistrySubregistry(self.config.v2_contracts, parent_registry, subregistry)) return subregistry;
+        var parent_buf: [42]u8 = undefined;
+        var sub_buf: [42]u8 = undefined;
+        std.log.warn("registry {s} points an entry at ETH registry {s}; indexing it as unset", .{ parent_registry.toHexBuf(&parent_buf), subregistry.toHexBuf(&sub_buf) });
+        return Address.zero;
+    }
+
     /// Migration kind: which V1→V2 controller (if any) handled the transfer.
     /// Locked vs unlocked matters: locked migrations preserve wrapper fuses;
     /// unlocked do not. Callers must distinguish to populate `wrapper_fuses` /
@@ -523,6 +534,7 @@ pub const Indexer = struct {
     // Persistence chokepoints — implementations in persistence.zig.
     pub const insertEventAndNotify = persistence.insertEventAndNotify;
     pub const seedV2Registries = persistence.seedV2Registries;
+    pub const pruneEthRegistrySubregistries = persistence.pruneEthRegistrySubregistries;
 
     // Sync driver + run loop — implementations in sync_driver.zig.
     pub const start = sync_driver.start;

@@ -133,6 +133,42 @@ pub fn isActiveContract(addr: Address, candidate: Address) bool {
     return !candidate.isZero() and addr.eql(candidate);
 }
 
+/// A registry that holds the .eth names, and the one parent allowed to point a V2 entry at it
+/// (zero: none may).
+pub const EthRegistryTarget = struct {
+    address: Address,
+    allowed_parent: Address,
+};
+
+/// The V2 ETH registry, which only the root may adopt, and the V1 contracts holding .eth names,
+/// which no V2 registry may adopt. Disabled (zero) contracts are left out.
+pub fn ethRegistryTargets(c: ContractAddresses, out: *[4]EthRegistryTarget) []const EthRegistryTarget {
+    const all = [_]EthRegistryTarget{
+        .{ .address = c.eth_registry, .allowed_parent = c.root_registry },
+        .{ .address = c.base_registrar, .allowed_parent = Address.zero },
+        .{ .address = c.ens_registry, .allowed_parent = Address.zero },
+        .{ .address = c.old_ens_registry, .allowed_parent = Address.zero },
+    };
+    var n: usize = 0;
+    for (all) |t| {
+        if (t.address.isZero()) continue;
+        out[n] = t;
+        n += 1;
+    }
+    return out[0..n];
+}
+
+/// True when a V2 entry in `parent_registry` points its subregistry at an ETH registry it may
+/// not adopt. Followed, such a pointer makes every .eth name owe a copy under the pointing
+/// label, so the indexer treats it as unset.
+pub fn isEthRegistrySubregistry(c: ContractAddresses, parent_registry: Address, subregistry: Address) bool {
+    var buf: [4]EthRegistryTarget = undefined;
+    for (ethRegistryTargets(c, &buf)) |t| {
+        if (subregistry.eql(t.address)) return t.allowed_parent.isZero() or !parent_registry.eql(t.allowed_parent);
+    }
+    return false;
+}
+
 pub fn getContractAddresses(network: Network) !ContractAddresses {
     return switch (network) {
         .sepolia => sepoliaAddresses(),

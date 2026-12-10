@@ -559,7 +559,7 @@ pub fn handleETHNameRegistered(self: *Indexer, protocol: models.Protocol, log: r
     defer abi.freeValues(data_values, self.allocator);
     const label_str = data_values[0].string;
     const owner = Address{ .bytes = data_values[1].address };
-    const subregistry = Address{ .bytes = data_values[2].address };
+    const subregistry = self.adoptableSubregistry(self.getEthRegistry(protocol), Address{ .bytes = data_values[2].address });
     const resolver = Address{ .bytes = data_values[3].address };
     const duration: u256 = data_values[4].uint256;
     const payment_token = Address{ .bytes = data_values[5].address };
@@ -1865,17 +1865,21 @@ pub fn handleSubregistryUpdated(self: *Indexer, protocol: models.Protocol, log: 
 ///    that were previously soft-deleted (re-link case).
 /// 5. Registers the new subregistry for monitoring and processes any
 ///    orphaned registrations waiting for this parent linkage.
+///
+/// A pointer at an ETH registry the parent may not adopt is indexed as unset;
+/// the stored event keeps the real address.
 fn processSubregistryPointerChange(
     self: *Indexer,
     protocol: models.Protocol,
     log: rpc.Log,
     token_id: u256,
-    new_subregistry: Address,
+    raw_subregistry: Address,
     sender_opt: ?Address,
     event_type: models.EventType,
 ) !void {
     const token_id_utils = @import("../../types/token_id.zig");
     const canonical_id = token_id_utils.getCanonicalId(token_id);
+    const new_subregistry = self.adoptableSubregistry(log.address, raw_subregistry);
 
     const block_timestamp = try self.getBlockTimestamp(protocol, log.block_number, log.block_timestamp);
 
@@ -1973,7 +1977,7 @@ fn processSubregistryPointerChange(
     }
 
     var subreg_hex_buf: [42]u8 = undefined;
-    const subreg_hex = new_subregistry.toHexBuf(&subreg_hex_buf);
+    const subreg_hex = raw_subregistry.toHexBuf(&subreg_hex_buf);
     var contract_hex_buf: [42]u8 = undefined;
     const contract_hex = log.address.toHexBuf(&contract_hex_buf);
 

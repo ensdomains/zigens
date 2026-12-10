@@ -125,6 +125,9 @@ pub fn start(self: *Indexer) !void {
     self.seedV2Registries() catch |err| {
         std.log.warn("Failed to seed V2 registries (non-fatal): {}", .{err});
     };
+    self.pruneEthRegistrySubregistries() catch |err| {
+        std.log.warn("Failed to prune ETH registry subregistry pointers (non-fatal): {}", .{err});
+    };
 
     // Drop non-essential indexes for faster bulk inserts during initial sync
     if (!self.initial_sync_complete.load(.acquire) and
@@ -307,6 +310,9 @@ pub fn startSingleProtocol(self: *Indexer, protocol: models.Protocol) !void {
     if (protocol == .v2) {
         self.seedV2Registries() catch |err| {
             std.log.warn("Failed to seed V2 registries (non-fatal): {}", .{err});
+        };
+        self.pruneEthRegistrySubregistries() catch |err| {
+            std.log.warn("Failed to prune ETH registry subregistry pointers (non-fatal): {}", .{err});
         };
     }
 

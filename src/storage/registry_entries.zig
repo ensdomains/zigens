@@ -17,6 +17,7 @@ const models = @import("../types/models.zig");
 const Address = @import("../types/address.zig").Address;
 const Hash = @import("../types/hash.zig").Hash;
 const token_id_utils = @import("../types/token_id.zig");
+const contracts = @import("../contracts.zig");
 
 fn formatU256HexBuf(buf: *[66]u8, value: u256) []const u8 {
     return std.fmt.bufPrint(buf, "0x{x:0>64}", .{value}) catch unreachable;
@@ -239,6 +240,71 @@ pub fn getSubregistry(
         return try Address.fromHex(addr_str);
     }
     return Address.zero;
+}
+
+pub const EthRegistryPrune = struct {
+    entries_cleared: u64 = 0,
+    registries_deleted: u64 = 0,
+    alias_work_deleted: u64 = 0,
+    aliases_deleted: u64 = 0,
+
+    pub fn any(self: EthRegistryPrune) bool {
+        return self.entries_cleared + self.registries_deleted + self.alias_work_deleted + self.aliases_deleted > 0;
+    }
+};
+
+/// Remove what an entry pointing at an ETH registry it may not adopt left behind from before
+/// such pointers were indexed as unset: the mirror edge is cleared (what the handler now
+/// writes), and the `registries` row, alias work and alias rows that edge produced are deleted.
+/// Idempotent; every statement is an indexed lookup on the target address.
+pub fn pruneEthRegistrySubregistries(
+    db: *Database,
+    protocol: models.Protocol,
+    targets: []const contracts.EthRegistryTarget,
+) !EthRegistryPrune {
+    try db.namesBarrier();
+    var out: EthRegistryPrune = .{};
+    for (targets) |t| {
+        {
+            var q = try Query.init(db,
+                \\UPDATE registry_entries SET subregistry = ?
+                \\WHERE protocol = ? AND subregistry = ? AND parent_registry <> ?
+            );
+            defer q.deinit();
+            try q.bindAddress(Address.zero);
+            try q.bindTextStatic(protocol.toString());
+            try q.bindAddress(t.address);
+            try q.bindAddress(t.allowed_parent);
+            try q.exec();
+            out.entries_cleared += q.changes();
+        }
+        {
+            var q = try Query.init(db, "DELETE FROM registries WHERE protocol = ? AND address = ? AND parent_registry <> ?");
+            defer q.deinit();
+            try q.bindTextStatic(protocol.toString());
+            try q.bindAddress(t.address);
+            try q.bindAddress(t.allowed_parent);
+            try q.exec();
+            out.registries_deleted += q.changes();
+        }
+        {
+            var q = try Query.init(db, "DELETE FROM alias_work WHERE protocol = ? AND registry = ?");
+            defer q.deinit();
+            try q.bindTextStatic(protocol.toString());
+            try q.bindAddress(t.address);
+            try q.exec();
+            out.alias_work_deleted += q.changes();
+        }
+        {
+            var q = try Query.init(db, "DELETE FROM names WHERE protocol = ? AND registry = ? AND is_alias = 1");
+            defer q.deinit();
+            try q.bindTextStatic(protocol.toString());
+            try q.bindAddress(t.address);
+            try q.exec();
+            out.aliases_deleted += q.changes();
+        }
+    }
+    return out;
 }
 
 /// One live `(parent_registry, canonical_id) -> subregistry` row from a batch

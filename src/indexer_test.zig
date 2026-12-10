@@ -462,6 +462,107 @@ test "seeded registries take RegistryCreated (root) or their first SubregistryUp
     try expectCreation(&database, eth_registry, 501, 1_700_000_501);
 }
 
+test "an entry pointing at an ETH registry is indexed as unset, live, on replay and by the startup prune" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var cfg = @import("config.zig").Config.fromEnv(allocator) catch return;
+    cfg.status_port = null;
+    cfg.webhooks_enabled = false;
+    defer cfg.deinit();
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+
+    const db_mod = @import("storage/database.zig");
+    var database = try db_mod.Database.init(allocator, ":memory:");
+    defer database.deinit();
+    const Indexer = @import("indexer/indexer.zig").Indexer;
+    var idx = try Indexer.init(allocator, threaded.io(), cfg, &database, null);
+    defer idx.deinit();
+
+    const hash_mod = @import("types/hash.zig");
+    const Hash = hash_mod.Hash;
+    const Address = @import("types/address.zig").Address;
+    const abi = @import("indexer/abi.zig");
+    const v1_names = @import("utils/v1_names.zig");
+
+    const eth_registry = idx.getEthRegistry(.v2);
+    const root_registry = cfg.v2_contracts.root_registry;
+    const base_registrar = cfg.v2_contracts.base_registrar;
+    if (eth_registry.isZero() or root_registry.isZero() or base_registrar.isZero()) return;
+    try idx.seedV2Registries();
+
+    const user_registry = try Address.fromHex("0x9999999999999999999999999999999999999999");
+    const tokenOf = struct {
+        fn run(label: []const u8) u256 {
+            const label_hash = v1_names.computeLabelHash(label);
+            return std.mem.readInt(u256, &label_hash.bytes, .big) & ~@as(u256, 0xffffffff);
+        }
+    }.run;
+    const pointerTopics = struct {
+        fn run(label: []const u8, subregistry: Address) [4]Hash {
+            var token_topic = Hash.zero;
+            std.mem.writeInt(u256, &token_topic.bytes, tokenOf(label), .big);
+            var sub_topic = Hash.zero;
+            @memcpy(sub_topic.bytes[12..32], &subregistry.bytes);
+            return .{ abi.EventSignatures.subregistry_updated_hash, token_topic, sub_topic, Hash.zero };
+        }
+    }.run;
+    const count = struct {
+        fn run(db: *db_mod.Database, sql: []const u8) !i64 {
+            var q = try db_mod.Query.init(db, sql);
+            defer q.deinit();
+            try std.testing.expect(try q.step());
+            return q.getInt64(0);
+        }
+    }.run;
+
+    var no_data = [_]u8{};
+    var link_user = pointerTopics("papa", user_registry);
+    var to_eth = pointerTopics("kami", eth_registry);
+    var to_v1 = pointerTopics("legacy", base_registrar);
+    try dispatchV2(&idx, Indexer.SUBREGISTRY_ENS_EVENTS, syntheticLog(eth_registry, link_user[0..], no_data[0..], 600, 1_700_000_600));
+    try dispatchV2(&idx, Indexer.SUBREGISTRY_ENS_EVENTS, syntheticLog(user_registry, to_eth[0..], no_data[0..], 700, 1_700_000_700));
+    try dispatchV2(&idx, Indexer.SUBREGISTRY_ENS_EVENTS, syntheticLog(user_registry, to_v1[0..], no_data[0..], 701, 1_700_000_701));
+
+    const expectUnset = struct {
+        fn run(db: *db_mod.Database, parent: Address, eth: Address, v1: Address) !void {
+            try std.testing.expect((try db.getRegistryEntrySubregistry(.v2, parent, tokenOf("kami"))).isZero());
+            try std.testing.expect((try db.getRegistryEntrySubregistry(.v2, parent, tokenOf("legacy"))).isZero());
+            var hex_eth: [42]u8 = undefined;
+            var hex_v1: [42]u8 = undefined;
+            const sql = try std.fmt.allocPrint(db.allocator, "SELECT count(*) FROM registries WHERE protocol = 'v2' AND (address = '{s}' OR address = '{s}')", .{ eth.toHexBuf(&hex_eth), v1.toHexBuf(&hex_v1) });
+            defer db.allocator.free(sql);
+            try std.testing.expectEqual(@as(i64, 1), try count(db, sql));
+            try std.testing.expectEqual(@as(i64, 0), try count(db, "SELECT count(*) FROM alias_work WHERE protocol = 'v2' AND done = 0 AND registry <> '0x9999999999999999999999999999999999999999'"));
+        }
+    }.run;
+    try expectUnset(&database, user_registry, eth_registry, base_registrar);
+    try std.testing.expectEqual(@as(i64, 2), try count(&database, "SELECT count(*) FROM events WHERE protocol = 'v2' AND event_type = 'SubregistryUpdated' AND contract_address = '0x9999999999999999999999999999999999999999'"));
+
+    try @import("indexer/replay.zig").replayV2RegistriesCore(&idx);
+    try expectUnset(&database, user_registry, eth_registry, base_registrar);
+
+    _ = try database.upsertRegistryEntrySubregistry(.v2, user_registry, tokenOf("kami"), eth_registry, 700, 1_700_000_700);
+    _ = try database.upsertRegistryEntrySubregistry(.v2, user_registry, tokenOf("legacy"), base_registrar, 701, 1_700_000_701);
+    for ([_]Address{ eth_registry, base_registrar }) |target| {
+        try database.insertRegistry(.{
+            .address = target,
+            .protocol = .v2,
+            .name = "kami.papa.eth",
+            .namehash = try hash_mod.namehash(allocator, "kami.papa.eth"),
+            .parent_registry = user_registry,
+            .created_block = 700,
+            .created_at = 1_700_000_700,
+        });
+    }
+    try database.enqueueAliasWork(.v2, eth_registry, 700);
+
+    try idx.pruneEthRegistrySubregistries();
+    try expectUnset(&database, user_registry, eth_registry, base_registrar);
+    try std.testing.expect((try database.getRegistryEntrySubregistry(.v2, eth_registry, tokenOf("papa"))).eql(user_registry));
+}
+
 test "buffered V2 name inserts are landed by the names barrier before any direct names access" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
