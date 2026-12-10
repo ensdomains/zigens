@@ -375,20 +375,6 @@ pub fn migrate(self: *Database) !void {
             const n = try resolvers.backfillResolverEntitiesFromNames(self);
             if (n > 0) std.log.info("Backfilled {d} resolver entities from names.resolver", .{n});
         }
-        // Ensure the root domain row exists (subgraph parity). The ENS root
-        // (namehash 0x000…000, empty name) isn't created by any event handler
-        // — the subgraph constructs it implicitly. Insert a synthetic row
-        // with `parent_namehash` self-referential to the root namehash; any
-        // ancestor walker terminates when it sees `namehash == parent_namehash`,
-        // mirroring how the subgraph handles the root.
-        //
-        // The cleanup-DELETE in front is one-time defensive plumbing: an
-        // earlier migration draft inserted the root with `parent_namehash = ''`,
-        // which makes downstream Hash.fromHex readers throw. INSERT OR IGNORE
-        // never overwrites, so we delete-and-recreate to guarantee the row
-        // has the current shape. The DELETE-key on (namehash, parent_namehash='')
-        // makes the fixup idempotent — once corrected, the predicate matches
-        // nothing on subsequent boots.
         // (No undo capture: migrate() runs before reorg_undo.ensureSchema, and
         // no cursor can exist during bootstrap — the trigger path captures
         // nothing here either, since triggers install after migrate.)
@@ -396,8 +382,16 @@ pub fn migrate(self: *Database) !void {
     }
 }
 
-/// The synthetic V1 root row (namehash 0x00…00): no event creates it, so it is seeded
-/// here at startup and again after a V1 rebuild clears the V1 rows.
+/// The synthetic V1 root row (namehash 0x00…00, empty name): no event creates it, so
+/// it is seeded here at startup and again after a V1 rebuild clears the V1 rows, the
+/// way the subgraph constructs its root implicitly. Its `parent_namehash` is the root
+/// namehash itself, so an ancestor walk ends where `namehash == parent_namehash`.
+///
+/// The DELETE is a one-time repair, not the seed's shape: an earlier draft wrote the
+/// root with `parent_namehash = ''`, which every Hash.fromHex reader of that column
+/// rejects. INSERT OR IGNORE never overwrites, so the malformed row is removed first.
+/// On a database whose root already has the self-referential parent the predicate
+/// matches nothing and the insert is ignored.
 pub fn ensureRootName(self: *Database) !void {
     try self.exec(
         \\DELETE FROM names
