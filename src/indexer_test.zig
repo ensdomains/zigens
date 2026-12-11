@@ -20,6 +20,7 @@ comptime {
     _ = @import("indexer/cdp_intake.zig");
     _ = @import("storage/raw_logs.zig");
     _ = @import("indexer/sync_watchdog.zig");
+    _ = @import("server/status.zig");
 }
 
 const dns = @import("utils/dns.zig");
