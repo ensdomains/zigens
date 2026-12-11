@@ -1,0 +1,208 @@
+# Mainnet ENSv1 stack, green slot. Self-contained: its own Postgres, the V1
+# indexer and a GraphQL API that serves this database only, reached as
+# v1-graphql.ens.dev. It shares nothing with the V2 slots
+# (docker-compose.mainnet*.yml) but the host: the ENSv2 API keeps serving V2
+# rows only, and the V1 bulk sync never loads the V2 Postgres or PgDog.
+#
+# Green copy of docker-compose.mainnet-v1.yml: every name shared across the
+# host or dokploy-network carries a -v1-mainnet-green suffix. API port 5660 and
+# status port 3006 follow the blue V1 slot (5659/3005). A V1 upgrade syncs the
+# idle slot, then switches v1-graphql.ens.dev between the two API containers.
+# Nothing is published on the host: Traefik reaches the API over dokploy-network.
+#
+# Deployed from the mainnet-v1 branch with auto-deploy OFF. Set in the Dokploy
+# environment, never committed: RPC_URL (the V1 key) and V1_PG_PASSWORD.
+
+services:
+  postgres-v1-mainnet-green:
+    image: postgres:18-alpine
+    container_name: ensv2-postgres-v1-mainnet-green
+    restart: unless-stopped
+    # Tuned for the one-off bulk load (23M blocks of V1 history) on a 64 GB
+    # host: large shared buffers, rare checkpoints, and enough maintenance
+    # memory for the index rebuild at the end of the initial sync.
+    command:
+      - postgres
+      - -c
+      - shared_buffers=8GB
+      - -c
+      - effective_cache_size=24GB
+      - -c
+      - maintenance_work_mem=2GB
+      - -c
+      - work_mem=64MB
+      - -c
+      - max_wal_size=32GB
+      - -c
+      - checkpoint_timeout=30min
+      - -c
+      - wal_compression=on
+      - -c
+      - random_page_cost=1.1
+    shm_size: 1g
+    deploy:
+      resources:
+        limits:
+          memory: ${V1_PG_MEMORY_LIMIT:-16g}
+          cpus: "${V1_PG_CPUS:-4}"
+    environment:
+      - POSTGRES_USER=zigens
+      - POSTGRES_PASSWORD=${V1_PG_PASSWORD}
+      - POSTGRES_DB=zigens_v1
+    volumes:
+      # The postgres:18 image keeps PGDATA under /var/lib/postgresql/18/; mount
+      # the parent so a major-version upgrade can live beside the old cluster.
+      - pg-data-v1-mainnet-green:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U zigens -d zigens_v1"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+    networks:
+      - ens-network-v1-mainnet-green
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "3"
+
+  indexer-v1-mainnet-green:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ensv2-indexer-v1-mainnet-green
+    # Memory ceiling as on the V2 slots, sized up for the rainbow lookup cache
+    # and the bulk-sync write buffer. The CPU cap bounds how hard the bulk
+    # sync can push the host's disks, which it shares with the V2 slots.
+    deploy:
+      resources:
+        limits:
+          memory: ${V1_INDEXER_MEMORY_LIMIT:-8g}
+          cpus: "${V1_INDEXER_CPUS:-2}"
+    mem_swappiness: 0
+    restart: unless-stopped
+    command: ["/app/ensv2-indexer-v1"]
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    depends_on:
+      postgres-v1-mainnet-green:
+        condition: service_healthy
+    volumes:
+      # Holds the rainbow table (~6 GB, downloaded on first start) and the
+      # entrypoint's download marker that the healthcheck reads.
+      - rainbow-v1-mainnet-green:/app/data
+    environment:
+      - DATABASE_BACKEND=postgres
+      - DATABASE_URL=postgres://zigens:${V1_PG_PASSWORD}@postgres-v1-mainnet-green:5432/zigens_v1
+      # The one-shot heals at the end of the initial sync run over millions of
+      # rows; the 120 s default would skip them with only a log line.
+      - DATABASE_STATEMENT_TIMEOUT=3600
+      # Each batch is one transaction and sync_state commits with it, so a
+      # Postgres crash costs at most the last batch, which is re-indexed.
+      - DATABASE_SYNCHRONOUS_COMMIT=off
+      # Legacy-registry events carry only labelhashes; before 2020 the rainbow
+      # table is the main source of readable labels.
+      - RAINBOW_PATH=/app/data/ens_rainbow.db
+      - DOWNLOAD_RAINBOW=true
+      - RPC_URL=${RPC_URL}
+      - NETWORK=mainnet
+      # A fresh V1 cursor starts at the 2017 registry deployment regardless;
+      # START_BLOCK is also the floor for resolver history sweeps, and its
+      # default (the 2020 registrar) would skip pre-2020 resolver history.
+      - START_BLOCK=3327417
+      - BATCH_SIZE=${V1_BATCH_SIZE:-10000}
+      - POLL_INTERVAL=12
+      - RPC_RATE_LIMIT_PER_SECOND=${V1_RPC_RATE_LIMIT_PER_SECOND:-25}
+      - STATUS_PORT=3006
+      - FINALITY_ENABLED=true
+      # Keeps every fetched log so a V1 --backfill can rebuild from them.
+      - RAW_LOG_CACHE=true
+      - WEBHOOKS_ENABLED=false
+    healthcheck:
+      test: ["CMD", "/app/healthcheck.sh"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    networks:
+      - ens-network-v1-mainnet-green
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "50m"
+        max-file: "5"
+
+  api-v1-mainnet-green:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ensv2-api-v1-mainnet-green
+    deploy:
+      resources:
+        limits:
+          memory: ${V1_API_MEMORY_LIMIT:-2g}
+    mem_swappiness: 0
+    restart: unless-stopped
+    command: ["/app/api-entrypoint.sh"]
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    depends_on:
+      postgres-v1-mainnet-green:
+        condition: service_healthy
+    environment:
+      - DATABASE_BACKEND=postgres
+      - DATABASE_URL=postgres://zigens:${V1_PG_PASSWORD}@postgres-v1-mainnet-green:5432/zigens_v1
+      # Direct connections, no pooler in this stack; stays well inside
+      # Postgres' default max_connections next to the indexer's.
+      - DATABASE_POOL_SIZE=${V1_API_POOL_SIZE:-20}
+      - DOWNLOAD_RAINBOW=false
+      - API_PORT=5660
+      # Inbound per-IP limit for the API (the indexer's RPC throttle is a
+      # different variable, see above).
+      - RATE_LIMIT_PER_SECOND=${API_RATE_LIMIT_PER_SECOND:-25}
+      - COVERAGE_STALE_AFTER_SECONDS=${COVERAGE_STALE_AFTER_SECONDS:-3600}
+      # Count the real proxy chain in front of the API; 0 would key the
+      # limiter on Traefik itself.
+      - TRUSTED_PROXY_HOPS=${TRUSTED_PROXY_HOPS:-1}
+      - NETWORK=mainnet
+      - GRAPHQL_MAX_DEPTH=10
+      - GRAPHQL_MAX_COST=${GRAPHQL_MAX_COST:-10000}
+      - RESOLVE_LIVE_ENABLED=${RESOLVE_LIVE_ENABLED:-true}
+      - RESOLVE_RPC_URL=${RESOLVE_RPC_URL:-${RPC_URL}}
+      - PRIMARY_VERIFY_ENABLED=${PRIMARY_VERIFY_ENABLED:-true}
+      - RESOLVE_CCIP_ENABLED=false
+      - WEBHOOKS_ENABLED=false
+      - METRICS_ENABLED=${METRICS_ENABLED:-false}
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1:5660/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    networks:
+      - ens-network-v1-mainnet-green
+      - dokploy-network
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  # Postgres <-> indexer <-> API; Postgres joins nothing else.
+  ens-network-v1-mainnet-green:
+    driver: bridge
+  # Dokploy's shared network, where Traefik lives. External: Dokploy owns it.
+  dokploy-network:
+    external: true
+
+volumes:
+  pg-data-v1-mainnet-green:
+    driver: local
+  rainbow-v1-mainnet-green:
+    driver: local
