@@ -189,14 +189,14 @@ pub const Indexer = struct {
         var status_server: ?*status_mod.StatusServer = null;
 
         if (cfg.status_port) |port| {
-            // Get current block from database (resume point) or use start_block
-            const current_block = try database.getSyncState(.v1) orelse cfg.start_block;
+            const era_start = eraStart(cfg, .v1);
+            const current_block = try database.getSyncState(.v1) orelse era_start;
 
             // Fetch target block from protocol if not specified
             const target_block = if (end_block) |eb| eb else blk: {
                 const current = v1_client.getBlockNumber() catch |err| {
-                    std.log.warn("Failed to fetch current block number from RPC: {any}. Using start_block as fallback.", .{err});
-                    break :blk cfg.start_block;
+                    std.log.warn("Failed to fetch current block number from RPC: {any}. Using the era start as fallback.", .{err});
+                    break :blk era_start;
                 };
                 std.log.info("Fetched current block from protocol: {d}", .{current});
                 break :blk current;
@@ -207,7 +207,8 @@ pub const Indexer = struct {
             status.* = IndexerStatus{
                 .current_block = current_block,
                 .target_block = target_block,
-                .start_block = cfg.start_block,
+                .start_block = era_start,
+                .resume_block = current_block,
                 .start_time = zsys.timestamp(),
                 .graphql_enabled = cfg.api_enabled,
                 .api_enabled = cfg.api_enabled,
@@ -263,6 +264,16 @@ pub const Indexer = struct {
         };
     }
 
+    /// First block of a protocol's indexed range on this network: for V1 the
+    /// temporary-registrar start where that history exists, else the deployment
+    /// block. This is where a fresh database begins syncing (see indexProtocol).
+    pub fn eraStart(cfg: config.Config, protocol: models.Protocol) u64 {
+        return switch (protocol) {
+            .v1 => if (cfg.v1_contracts.temp_registrar_start_block > 0) cfg.v1_contracts.temp_registrar_start_block else cfg.v1_contracts.v1_deployment_block,
+            .v2 => cfg.v2_contracts.v2_deployment_block,
+        };
+    }
+
     /// Initialize indexer for a single protocol (V1 or V2 only)
     pub fn initSingleProtocol(allocator: std.mem.Allocator, io: std.Io, cfg: config.Config, database: *db.Database, protocol: models.Protocol, end_block: ?u64) !Indexer {
         const http_client = try allocator.create(std.http.Client);
@@ -289,18 +300,14 @@ pub const Indexer = struct {
         var status_server: ?*status_mod.StatusServer = null;
 
         if (cfg.status_port) |port| {
-            // Get current block from database (resume point) or use appropriate deployment block
-            const deployment_block = switch (protocol) {
-                .v1 => cfg.v1_contracts.v1_deployment_block,
-                .v2 => cfg.v2_contracts.v2_deployment_block,
-            };
-            const current_block = try database.getSyncState(protocol) orelse deployment_block;
+            const era_start = eraStart(cfg, protocol);
+            const current_block = try database.getSyncState(protocol) orelse era_start;
 
             // Fetch target block from protocol if not specified
             const target_block = if (end_block) |eb| eb else blk: {
                 const current = client.getBlockNumber() catch |err| {
-                    std.log.warn("Failed to fetch current block number from RPC: {any}. Using deployment block as fallback.", .{err});
-                    break :blk deployment_block;
+                    std.log.warn("Failed to fetch current block number from RPC: {any}. Using the era start as fallback.", .{err});
+                    break :blk era_start;
                 };
                 std.log.info("Fetched current block from protocol: {d}", .{current});
                 break :blk current;
@@ -311,7 +318,8 @@ pub const Indexer = struct {
             status.* = IndexerStatus{
                 .current_block = current_block,
                 .target_block = target_block,
-                .start_block = deployment_block,
+                .start_block = era_start,
+                .resume_block = current_block,
                 .start_time = zsys.timestamp(),
                 .graphql_enabled = cfg.api_enabled,
                 .api_enabled = cfg.api_enabled,

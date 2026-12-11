@@ -2,10 +2,18 @@ const std = @import("std");
 const zsys = @import("../utils/system.zig");
 const Conn = @import("../api/http_util.zig").Conn;
 
+/// Seconds of this run's own indexing before the ETA is shown; a shorter sample
+/// is dominated by startup and one or two chunks.
+pub const ETA_MIN_ELAPSED_SECONDS: i64 = 60;
+
 pub const IndexerStatus = struct {
     current_block: u64,
     target_block: u64,
+    /// First block of the indexed range; progress is measured from here.
     start_block: u64,
+    /// Block the process resumed from; the ETA rate is measured from here, so a
+    /// restart mid-sync does not credit this run with the blocks earlier runs did.
+    resume_block: u64,
     start_time: i64,
     graphql_enabled: bool,
     api_enabled: bool,
@@ -15,6 +23,7 @@ pub const IndexerStatus = struct {
     pub fn getProgress(self: IndexerStatus) f64 {
         if (self.target_block <= self.start_block) return 100.0;
         if (self.current_block >= self.target_block) return 100.0;
+        if (self.current_block <= self.start_block) return 0.0;
         const total = self.target_block - self.start_block;
         const done = self.current_block - self.start_block;
         const progress = (@as(f64, @floatFromInt(done)) / @as(f64, @floatFromInt(total))) * 100.0;
@@ -22,22 +31,34 @@ pub const IndexerStatus = struct {
     }
 
     pub fn getETA(self: IndexerStatus) ?i64 {
+        return self.etaAt(zsys.timestamp());
+    }
+
+    pub fn etaAt(self: IndexerStatus, now: i64) ?i64 {
         if (self.indexing_complete) return null;
-        if (self.current_block <= self.start_block) return null;
-
-        const elapsed = zsys.timestamp() - self.start_time;
-        if (elapsed <= 0) return null;
-
-        const blocks_done = self.current_block - self.start_block;
-        // If we've reached or passed the target, no ETA needed
         if (self.current_block >= self.target_block) return null;
-        const blocks_remaining = self.target_block - self.current_block;
-        if (blocks_done == 0) return null;
+        if (self.current_block <= self.resume_block) return null;
 
-        const rate = @as(f64, @floatFromInt(elapsed)) / @as(f64, @floatFromInt(blocks_done));
-        return @intFromFloat(rate * @as(f64, @floatFromInt(blocks_remaining)));
+        const elapsed = now - self.start_time;
+        if (elapsed < ETA_MIN_ELAPSED_SECONDS) return null;
+
+        const blocks_done = self.current_block - self.resume_block;
+        const blocks_remaining = self.target_block - self.current_block;
+        const seconds_per_block = @as(f64, @floatFromInt(elapsed)) / @as(f64, @floatFromInt(blocks_done));
+        return @intFromFloat(seconds_per_block * @as(f64, @floatFromInt(blocks_remaining)));
     }
 };
+
+fn formatEta(buf: []u8, status: *const IndexerStatus) ![]const u8 {
+    if (status.indexing_complete) return std.fmt.bufPrint(buf, "Complete", .{});
+    const seconds = status.getETA() orelse return std.fmt.bufPrint(buf, "Calculating...", .{});
+    const hours = @divTrunc(seconds, 3600);
+    const mins = @divTrunc(@rem(seconds, 3600), 60);
+    const secs = @rem(seconds, 60);
+    if (hours > 0) return std.fmt.bufPrint(buf, "{d}h {d}m {d}s", .{ hours, mins, secs });
+    if (mins > 0) return std.fmt.bufPrint(buf, "{d}m {d}s", .{ mins, secs });
+    return std.fmt.bufPrint(buf, "{d}s", .{secs});
+}
 
 pub const StatusServer = struct {
     allocator: std.mem.Allocator,
@@ -183,27 +204,8 @@ pub const StatusServer = struct {
 
 fn generateHTML(allocator: std.mem.Allocator, status: *IndexerStatus) ![]const u8 {
     const progress = status.getProgress();
-    const eta = status.getETA();
-
-    var eta_str = try allocator.alloc(u8, 50);
-    defer allocator.free(eta_str);
-
-    if (status.indexing_complete) {
-        eta_str = try std.fmt.allocPrint(allocator, "Complete", .{});
-    } else if (eta) |seconds| {
-        const hours = @divTrunc(seconds, 3600);
-        const mins = @divTrunc(@rem(seconds, 3600), 60);
-        const secs = @rem(seconds, 60);
-        if (hours > 0) {
-            eta_str = try std.fmt.allocPrint(allocator, "{d}h {d}m {d}s", .{ hours, mins, secs });
-        } else if (mins > 0) {
-            eta_str = try std.fmt.allocPrint(allocator, "{d}m {d}s", .{ mins, secs });
-        } else {
-            eta_str = try std.fmt.allocPrint(allocator, "{d}s", .{secs});
-        }
-    } else {
-        eta_str = try std.fmt.allocPrint(allocator, "Calculating...", .{});
-    }
+    var eta_buf: [64]u8 = undefined;
+    const eta_str = try formatEta(&eta_buf, status);
 
     const html = try std.fmt.allocPrint(allocator,
         \\<!DOCTYPE html>
@@ -338,34 +340,16 @@ fn generateHTML(allocator: std.mem.Allocator, status: *IndexerStatus) ![]const u
 
 fn generateJSON(allocator: std.mem.Allocator, status: *IndexerStatus) ![]const u8 {
     const progress = status.getProgress();
-    const eta = status.getETA();
-
-    var eta_str = try allocator.alloc(u8, 50);
-    defer allocator.free(eta_str);
-
-    if (status.indexing_complete) {
-        eta_str = try std.fmt.allocPrint(allocator, "Complete", .{});
-    } else if (eta) |seconds| {
-        const hours = @divTrunc(seconds, 3600);
-        const mins = @divTrunc(@rem(seconds, 3600), 60);
-        const secs = @rem(seconds, 60);
-        if (hours > 0) {
-            eta_str = try std.fmt.allocPrint(allocator, "{d}h {d}m {d}s", .{ hours, mins, secs });
-        } else if (mins > 0) {
-            eta_str = try std.fmt.allocPrint(allocator, "{d}m {d}s", .{ mins, secs });
-        } else {
-            eta_str = try std.fmt.allocPrint(allocator, "{d}s", .{secs});
-        }
-    } else {
-        eta_str = try std.fmt.allocPrint(allocator, "Calculating...", .{});
-    }
+    var eta_buf: [64]u8 = undefined;
+    const eta_str = try formatEta(&eta_buf, status);
 
     const json = try std.fmt.allocPrint(allocator,
-        \\{{"current_block":{d},"target_block":{d},"start_block":{d},"progress":{d:.2},"eta":"{s}","graphql_enabled":{s},"api_enabled":{s},"webhooks_enabled":{s},"indexing_complete":{s}}}
+        \\{{"current_block":{d},"target_block":{d},"start_block":{d},"resume_block":{d},"progress":{d:.2},"eta":"{s}","graphql_enabled":{s},"api_enabled":{s},"webhooks_enabled":{s},"indexing_complete":{s}}}
     , .{
         status.current_block,
         status.target_block,
         status.start_block,
+        status.resume_block,
         progress,
         eta_str,
         if (status.graphql_enabled) "true" else "false",
@@ -375,4 +359,52 @@ fn generateJSON(allocator: std.mem.Allocator, status: *IndexerStatus) ![]const u
     });
 
     return json;
+}
+
+fn testStatus(start: u64, resumed_at: u64, current: u64, target: u64) IndexerStatus {
+    return .{
+        .current_block = current,
+        .target_block = target,
+        .start_block = start,
+        .resume_block = resumed_at,
+        .start_time = 1_000,
+        .graphql_enabled = true,
+        .api_enabled = true,
+        .webhooks_enabled = false,
+        .indexing_complete = false,
+    };
+}
+
+test "progress spans the whole indexed range, not just this run" {
+    const s = testStatus(3_327_417, 13_377_417, 13_427_417, 26_610_131);
+    try std.testing.expectApproxEqAbs(@as(f64, 43.38), s.getProgress(), 0.01);
+    try std.testing.expectEqual(@as(f64, 0.0), testStatus(100, 100, 100, 200).getProgress());
+    try std.testing.expectEqual(@as(f64, 100.0), testStatus(100, 150, 200, 200).getProgress());
+}
+
+test "eta rate counts only blocks indexed since the resume point" {
+    const s = testStatus(3_327_417, 13_377_417, 13_427_417, 26_610_131);
+    const eta = s.etaAt(1_000 + 120).?;
+    const expected: i64 = @intFromFloat(120.0 / 50_000.0 * @as(f64, @floatFromInt(26_610_131 - 13_427_417)));
+    try std.testing.expectEqual(expected, eta);
+}
+
+test "eta is withheld until the run has a usable sample" {
+    const s = testStatus(3_327_417, 13_377_417, 13_427_417, 26_610_131);
+    try std.testing.expectEqual(@as(?i64, null), s.etaAt(1_000 + ETA_MIN_ELAPSED_SECONDS - 1));
+    try std.testing.expect(s.etaAt(1_000 + ETA_MIN_ELAPSED_SECONDS) != null);
+    try std.testing.expectEqual(@as(?i64, null), testStatus(0, 500, 500, 1_000).etaAt(5_000));
+    var done = testStatus(0, 500, 1_000, 1_000);
+    try std.testing.expectEqual(@as(?i64, null), done.etaAt(5_000));
+    done.indexing_complete = true;
+    try std.testing.expectEqual(@as(?i64, null), done.etaAt(5_000));
+}
+
+test "json carries start and resume blocks" {
+    var s = testStatus(3_327_417, 13_377_417, 13_427_417, 26_610_131);
+    const json = try generateJSON(std.testing.allocator, &s);
+    defer std.testing.allocator.free(json);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"start_block\":3327417") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"resume_block\":13377417") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"progress\":43.38") != null);
 }
