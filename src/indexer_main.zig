@@ -180,6 +180,10 @@ pub fn main(init: std.process.Init) !void {
     // their source rows, then V2), then exit without entering the live index loop.
     if (args.backfill) {
         std.log.info("Running in --backfill mode: rebuilding names + records + roles + registrations from stored events (V1 then V2)", .{});
+        // Close the GraphQL gate (storage/sync_readiness.zig) while the projections are
+        // cleared and rebuilt; it stays closed if the rebuild fails part-way.
+        try idx.database.setSyncReady(.v1, false);
+        try idx.database.setSyncReady(.v2, false);
         try idx.clearReplayStatus();
         // V1 refuses before clearing anything when raw_logs cannot rebuild it; V2 does
         // not depend on raw_logs, so its rebuild still runs.
@@ -195,6 +199,8 @@ pub fn main(init: std.process.Init) !void {
         try idx.replayV2AliasesCore(); // after names + registries (needs the rebuilt registry_entries mirror)
         try idx.replayAccountsCore(); // after names + registrations (backfill seed reads them)
         try idx.writeReplayStatus();
+        try idx.database.setSyncReady(.v1, true);
+        try idx.database.setSyncReady(.v2, true);
         std.log.info("Backfill complete. Exiting.", .{});
         return;
     }
