@@ -226,8 +226,7 @@ pub fn backfillPreMigrationNames(self: *Indexer) !void {
 /// When BaseRegistrar NameRegistered fires before the ETH Controller event (cross-chunk race),
 /// the handler stores the event but skips name creation because the label isn't in v1_labels yet.
 /// Once the label is later resolved (by ETH Controller NameRegistered/NameRenewed), this function
-/// finds v1_labels entries without corresponding name records and creates them, then
-/// heals the rows that exist but still hold a `[labelhash]` placeholder.
+/// finds v1_labels entries without corresponding name records and creates them.
 pub fn backfillMissingEth2LDNames(self: *Indexer) !void {
     // Idempotent: rerun on every sync-complete to catch chunk-boundary races at the indexing head.
     std.log.info("Starting missing .eth 2LD names backfill...", .{});
@@ -382,8 +381,6 @@ pub fn backfillMissingEth2LDNames(self: *Indexer) !void {
     };
 
     std.log.info("Missing .eth 2LD backfill complete: found {d} labels without names, created {d} records", .{ total_found, created_count });
-
-    try healEth2LDPlaceholders(self);
 }
 
 /// Replace a `.eth` 2LD's `[labelhash]` placeholder with `label` and carry the new name
@@ -410,7 +407,9 @@ pub fn healEth2LDPlaceholder(self: *Indexer, namehash: Hash, label: []const u8) 
 /// other way stayed a placeholder: an auction-era name known only by hash until a
 /// controller renewal named it, renewed during a bulk sync (which skips the live
 /// heal), or labelled by `backfillPreMigrationNames`, which only re-dates a row that
-/// already exists. Idempotent: a healed row drops out of the candidate set.
+/// already exists. Runs at every sync completion (bulk or not, since a small-gap start
+/// still buffers V1 writes) and after a V1 replay. Idempotent: a healed row drops out
+/// of the candidate set.
 pub fn healEth2LDPlaceholders(self: *Indexer) !void {
     try self.database.namesBarrier();
     var arena = std.heap.ArenaAllocator.init(self.allocator);

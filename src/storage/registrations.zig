@@ -119,20 +119,9 @@ pub fn updateRegistrationRegistrant(
     try q.exec();
 }
 
-/// Enrich an existing registrations row with controller-side economics data.
-///
-/// The canonical row is written by BaseRegistrar.NameRegistered (V1) or
-/// PermissionedRegistry.LabelRegistered (V2), neither of which carries cost,
-/// premium, the human-readable label preimage, or referrer — those live in
-/// the matching ETH Controller event that fires shortly after in the same tx.
-/// This UPDATE backfills those columns once the controller event arrives.
-///
-/// Silently a no-op if no row matches (controller event seen before
-/// registrar event — unexpected per typical V1/V2 ordering but harmless;
-/// debug-logged so it's still observable).
-/// Set the label preimage on a name's registrations that have none, once a later
-/// event (a controller renewal, or the post-sync heal) reveals it. The subgraph sets
-/// `Registration.labelName` from renewals the same way.
+/// Set the label preimage on a name's registrations that have none, once the
+/// placeholder heal (fed by a controller renewal or the post-sync pass) reveals it.
+/// The subgraph sets `Registration.labelName` from renewals the same way.
 pub fn fillRegistrationLabelName(db: *Database, protocol: models.Protocol, namehash: Hash, label_name: []const u8) !void {
     try reorg_undo.captureWhere(db, "registrations", "U", "protocol = ? AND namehash = ? AND label_name IS NULL", .{ protocol, namehash });
     var q = try db_module.Query.initCached(db,
@@ -146,6 +135,17 @@ pub fn fillRegistrationLabelName(db: *Database, protocol: models.Protocol, nameh
     try q.exec();
 }
 
+/// Enrich an existing registrations row with controller-side economics data.
+///
+/// The canonical row is written by BaseRegistrar.NameRegistered (V1) or
+/// PermissionedRegistry.LabelRegistered (V2), neither of which carries cost,
+/// premium, the human-readable label preimage, or referrer — those live in
+/// the matching ETH Controller event that fires shortly after in the same tx.
+/// This UPDATE backfills those columns once the controller event arrives.
+///
+/// Silently a no-op if no row matches (controller event seen before
+/// registrar event — unexpected per typical V1/V2 ordering but harmless;
+/// debug-logged so it's still observable).
 pub fn updateRegistrationEconomics(
     db: *Database,
     protocol: models.Protocol,

@@ -261,6 +261,12 @@ pub fn start(self: *Indexer) !void {
                     std.log.warn("reorg undo-log: failed to clear v2 cursor before heals: {}", .{err});
                 self.invalidateReorgCursor();
             }
+            // Unconditional, unlike the bulk-only heals above: a small-gap start still
+            // buffers V1 writes outside the reorg window, so its renewals skipped the
+            // live placeholder heal. No-op without candidates.
+            self.healEth2LDPlaceholders() catch |err| {
+                std.log.err("Failed to heal .eth 2LD placeholders: {}", .{err});
+            };
             self.relinkMigratedV2Names() catch |err| {
                 std.log.err("Failed to relink migrated V2 names: {}", .{err});
             };
@@ -491,6 +497,13 @@ pub fn startSingleProtocol(self: *Indexer, protocol: models.Protocol) !void {
                             std.log.err("Failed to backfill missing .eth 2LD names: {}", .{err});
                         };
                     }
+
+                    // Unconditional, unlike the bulk-only heals above: a small-gap start
+                    // still buffers V1 writes outside the reorg window, so its renewals
+                    // skipped the live placeholder heal. No-op without candidates.
+                    self.healEth2LDPlaceholders() catch |err| {
+                        std.log.err("Failed to heal .eth 2LD placeholders: {}", .{err});
+                    };
 
                     // A V2 indexer sharing this database may have indexed migrations
                     // before their V1 rows existed here.
