@@ -258,8 +258,11 @@ pub fn migrate(self: *Database) !void {
     }
     if (self.hasTable("names")) {
         try self.exec("CREATE INDEX IF NOT EXISTS idx_names_resolver_namehash ON names(resolver, namehash)");
-        try self.exec("CREATE INDEX IF NOT EXISTS idx_names_parent_name_name ON names(parent_name, name, protocol)");
+        try self.exec(textIndexes(self)[5]);
     }
+    // The text indexes changed form on Postgres (TEXT_INDEXES_PG); a database from
+    // before that still has btrees that fail on the first oversized key.
+    if (self.isPostgres()) try convertPgTextIndexes(self);
     if (self.hasTable("events")) {
         if (self.isPostgres()) {
             try self.exec("CREATE INDEX IF NOT EXISTS idx_events_resource_extracted ON events ((data::jsonb ->> 'resource'))");
@@ -534,14 +537,11 @@ const SYNC_CREATE_INDEXES = [_][]const u8{
     "CREATE INDEX IF NOT EXISTS idx_events_protocol ON events(protocol)",
     "CREATE INDEX IF NOT EXISTS idx_events_type ON events(event_type)",
     "CREATE INDEX IF NOT EXISTS idx_events_block ON events(block_number)",
-    "CREATE INDEX IF NOT EXISTS idx_events_name ON events(name)",
     "CREATE INDEX IF NOT EXISTS idx_events_namehash ON events(namehash)",
     "CREATE INDEX IF NOT EXISTS idx_events_contract_address ON events(contract_address)",
     "CREATE INDEX IF NOT EXISTS idx_events_protocol_type_block ON events(protocol, event_type, block_number)",
     "CREATE INDEX IF NOT EXISTS idx_events_block_log ON events(block_number, log_index)",
     "CREATE INDEX IF NOT EXISTS idx_names_protocol ON names(protocol)",
-    "CREATE INDEX IF NOT EXISTS idx_names_name ON names(name)",
-    "CREATE INDEX IF NOT EXISTS idx_names_label ON names(label)",
     "CREATE INDEX IF NOT EXISTS idx_names_owner ON names(owner)",
     "CREATE INDEX IF NOT EXISTS idx_names_expiry ON names(expiry)",
     "CREATE INDEX IF NOT EXISTS idx_names_registry ON names(protocol, registry)",
@@ -555,9 +555,6 @@ const SYNC_CREATE_INDEXES = [_][]const u8{
     "CREATE INDEX IF NOT EXISTS idx_names_registrant ON names(registrant)",
     "CREATE INDEX IF NOT EXISTS idx_names_v1_label_hash ON names(v1_label_hash)",
     "CREATE INDEX IF NOT EXISTS idx_names_parent_namehash ON names(parent_namehash)",
-    // Placeholder-parent child rename and the subdomains listing both filter
-    // on parent_name; without this each one scans the whole table.
-    "CREATE INDEX IF NOT EXISTS idx_names_parent_name ON names(parent_name)",
     "CREATE INDEX IF NOT EXISTS idx_names_is_wrapped ON names(is_wrapped)",
     "CREATE INDEX IF NOT EXISTS idx_names_is_v1_name ON names(is_v1_name)",
     "CREATE INDEX IF NOT EXISTS idx_names_wrapper_expiry ON names(wrapper_expiry)",
@@ -585,7 +582,6 @@ const SYNC_CREATE_INDEXES = [_][]const u8{
     "CREATE INDEX IF NOT EXISTS idx_approvals_token_id ON approvals(token_id)",
     "CREATE INDEX IF NOT EXISTS idx_approvals_owner ON approvals(owner)",
     "CREATE INDEX IF NOT EXISTS idx_name_history_namehash ON name_history(namehash)",
-    "CREATE INDEX IF NOT EXISTS idx_name_history_protocol_name ON name_history(protocol, name)",
     "CREATE INDEX IF NOT EXISTS idx_name_history_change_type ON name_history(change_type)",
     "CREATE INDEX IF NOT EXISTS idx_name_history_block ON name_history(protocol, block_number)",
     "CREATE INDEX IF NOT EXISTS idx_name_history_timestamp ON name_history(timestamp)",
@@ -673,7 +669,7 @@ pub fn dropSyncIndexes(self: *Database) !void {
 /// sync WITHOUT them. Called both by dropSyncIndexes and by the small-gap
 /// startup path that skips the drop entirely. All idempotent.
 pub fn ensureSyncPathIndexes(self: *Database) void {
-    self.exec("CREATE INDEX IF NOT EXISTS idx_events_name ON events(name)") catch |err|
+    self.exec(textIndexes(self)[0]) catch |err|
         std.log.err("ensure idx_events_name failed: {}", .{err});
     self.exec("CREATE INDEX IF NOT EXISTS idx_names_parent_namehash ON names(parent_namehash)") catch |err|
         std.log.err("ensure idx_names_parent_namehash failed: {}", .{err});
@@ -714,8 +710,131 @@ const SYNC_CREATE_NAMES_INDEXES = [_][]const u8{
     "CREATE INDEX IF NOT EXISTS idx_names_is_reachable ON names(protocol, is_reachable)",
     "CREATE INDEX IF NOT EXISTS idx_names_registry_reachable ON names(protocol, registry, is_reachable)",
     "CREATE INDEX IF NOT EXISTS idx_names_is_normalized ON names(is_normalized)",
-    "CREATE INDEX IF NOT EXISTS idx_names_subdomain_count ON names(parent_name) WHERE is_reachable = 1 AND NOT (owner = '0x0000000000000000000000000000000000000000' AND resolver = '0x0000000000000000000000000000000000000000')",
 };
+
+/// Indexes over unbounded user text: names, labels, record keys. Postgres caps a
+/// btree entry at ~2.7 KB and mainnet block 12953065 registers a 39 KB .eth label,
+/// so there these are hash indexes (they only serve equality lookups), a 256-char
+/// prefix in the composite the subdomain pager orders by (names_read orders by
+/// `left(name, 256), name` to match), and sha256 of the text inside the UNIQUE keys
+/// (schema_keys.pgConflictExpr repeats the expression as the ON CONFLICT target).
+/// SQLite has no such limit and keeps plain btrees. tools/gen_pg_schema.py emits the
+/// same Postgres DDL for a fresh schema; keep the two in step.
+const TEXT_INDEXES_SQLITE = [_][]const u8{
+    "CREATE INDEX IF NOT EXISTS idx_events_name ON events(name)",
+    "CREATE INDEX IF NOT EXISTS idx_event_attributions_name ON event_attributions(name)",
+    "CREATE INDEX IF NOT EXISTS idx_names_name ON names(name)",
+    "CREATE INDEX IF NOT EXISTS idx_names_label ON names(label)",
+    "CREATE INDEX IF NOT EXISTS idx_names_parent_name ON names(parent_name)",
+    "CREATE INDEX IF NOT EXISTS idx_names_parent_name_name ON names(parent_name, name, protocol)",
+    "CREATE INDEX IF NOT EXISTS idx_names_subdomain_count ON names(parent_name) WHERE is_reachable = 1 AND NOT (owner = '0x0000000000000000000000000000000000000000' AND resolver = '0x0000000000000000000000000000000000000000')",
+    "CREATE INDEX IF NOT EXISTS idx_name_history_protocol_name ON name_history(protocol, name)",
+    "CREATE INDEX IF NOT EXISTS idx_v1_labels_label ON v1_labels(label)",
+    "CREATE INDEX IF NOT EXISTS idx_resolver_texts_key ON resolver_texts(key)",
+};
+
+const TEXT_INDEXES_PG = [_][]const u8{
+    "CREATE INDEX IF NOT EXISTS idx_events_name ON events USING hash (name)",
+    "CREATE INDEX IF NOT EXISTS idx_event_attributions_name ON event_attributions USING hash (name)",
+    "CREATE INDEX IF NOT EXISTS idx_names_name ON names USING hash (name)",
+    "CREATE INDEX IF NOT EXISTS idx_names_label ON names USING hash (label)",
+    "CREATE INDEX IF NOT EXISTS idx_names_parent_name ON names USING hash (parent_name)",
+    "CREATE INDEX IF NOT EXISTS idx_names_parent_name_name ON names (parent_name, left(name, 256), protocol)",
+    "CREATE INDEX IF NOT EXISTS idx_names_subdomain_count ON names USING hash (parent_name) WHERE is_reachable = 1 AND NOT (owner = '0x0000000000000000000000000000000000000000' AND resolver = '0x0000000000000000000000000000000000000000')",
+    "CREATE INDEX IF NOT EXISTS idx_name_history_protocol_name ON name_history USING hash (name)",
+    "CREATE INDEX IF NOT EXISTS idx_v1_labels_label ON v1_labels USING hash (label)",
+    "CREATE INDEX IF NOT EXISTS idx_resolver_texts_key ON resolver_texts USING hash (key)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_resolver_texts_key ON resolver_texts (protocol, resolver, namehash, ens_text_sha256(key))",
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_resolver_datas_key ON resolver_datas (protocol, resolver, namehash, ens_text_sha256(key))",
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_resolver_aliases_from_name ON resolver_aliases (resolver, ens_text_sha256(from_name))",
+};
+
+/// Index expressions must be IMMUTABLE and convert_to() is only STABLE, so the
+/// sha256 of a text key goes through this function, declared IMMUTABLE: with the
+/// database encoding fixed at UTF8 its result cannot change. Same text as the
+/// generated schema's.
+const PG_TEXT_SHA256_FUNCTION =
+    \\CREATE OR REPLACE FUNCTION ens_text_sha256(text) RETURNS bytea
+    \\LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
+    \\RETURN sha256(convert_to($1, 'UTF8'))
+;
+
+fn textIndexes(self: *Database) []const []const u8 {
+    return if (self.isPostgres()) &TEXT_INDEXES_PG else &TEXT_INDEXES_SQLITE;
+}
+
+/// A Postgres database created before TEXT_INDEXES_PG still carries the btree forms,
+/// which reject the first row with a key over ~2.7 KB. Each spec names the index, a
+/// substring that only its current definition contains, and that definition.
+const PgTextIndexSpec = struct { name: []const u8, marker: []const u8, create: []const u8 };
+const PG_TEXT_INDEX_SPECS = [_]PgTextIndexSpec{
+    .{ .name = "idx_events_name", .marker = "USING hash", .create = TEXT_INDEXES_PG[0] },
+    .{ .name = "idx_event_attributions_name", .marker = "USING hash", .create = TEXT_INDEXES_PG[1] },
+    .{ .name = "idx_names_name", .marker = "USING hash", .create = TEXT_INDEXES_PG[2] },
+    .{ .name = "idx_names_label", .marker = "USING hash", .create = TEXT_INDEXES_PG[3] },
+    .{ .name = "idx_names_parent_name", .marker = "USING hash", .create = TEXT_INDEXES_PG[4] },
+    .{ .name = "idx_names_parent_name_name", .marker = "left", .create = TEXT_INDEXES_PG[5] },
+    .{ .name = "idx_names_subdomain_count", .marker = "USING hash", .create = TEXT_INDEXES_PG[6] },
+    .{ .name = "idx_name_history_protocol_name", .marker = "USING hash", .create = TEXT_INDEXES_PG[7] },
+    .{ .name = "idx_v1_labels_label", .marker = "USING hash", .create = TEXT_INDEXES_PG[8] },
+    .{ .name = "idx_resolver_texts_key", .marker = "USING hash", .create = TEXT_INDEXES_PG[9] },
+};
+
+/// Tables whose SQLite UNIQUE key holds unbounded text. Postgres drops that table
+/// constraint and indexes sha256 of the text instead (the matching entry of
+/// TEXT_INDEXES_PG); each has exactly one UNIQUE constraint.
+const PgHashedUnique = struct { table: []const u8, create: []const u8 };
+const PG_HASHED_UNIQUES = [_]PgHashedUnique{
+    .{ .table = "resolver_texts", .create = TEXT_INDEXES_PG[10] },
+    .{ .table = "resolver_datas", .create = TEXT_INDEXES_PG[11] },
+    .{ .table = "resolver_aliases", .create = TEXT_INDEXES_PG[12] },
+};
+
+fn convertPgTextIndexes(self: *Database) !void {
+    for (PG_TEXT_INDEX_SPECS) |spec| {
+        if (try pgIndexDef(self, spec.name)) |def| {
+            defer self.allocator.free(def);
+            if (std.mem.indexOf(u8, def, spec.marker) != null) continue;
+            var buf: [96]u8 = undefined;
+            try self.exec(std.fmt.bufPrint(&buf, "DROP INDEX IF EXISTS {s}", .{spec.name}) catch unreachable);
+            std.log.info("Dropped the btree form of {s}; recreating it in its Postgres form", .{spec.name});
+        }
+        try self.exec(spec.create);
+    }
+    try self.exec(PG_TEXT_SHA256_FUNCTION);
+    for (PG_HASHED_UNIQUES) |u| {
+        if (!self.hasTable(u.table)) continue;
+        if (try pgUniqueConstraintName(self, u.table)) |cname| {
+            defer self.allocator.free(cname);
+            const sql = try std.fmt.allocPrint(self.allocator, "ALTER TABLE {s} DROP CONSTRAINT \"{s}\"", .{ u.table, cname });
+            defer self.allocator.free(sql);
+            try self.exec(sql);
+            std.log.info("Dropped UNIQUE constraint {s} on {s}; its key is indexed as sha256(text) instead", .{ cname, u.table });
+        }
+        try self.exec(u.create);
+    }
+}
+
+fn pgIndexDef(self: *Database, name: []const u8) !?[]u8 {
+    var q = try Query.init(self, "SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND indexname = ?");
+    defer q.deinit();
+    try q.bindText(name);
+    if (!try q.step()) return null;
+    return try q.getText(0);
+}
+
+fn pgUniqueConstraintName(self: *Database, table: []const u8) !?[]u8 {
+    var q = try Query.init(self,
+        \\SELECT c.conname FROM pg_constraint c
+        \\JOIN pg_class t ON t.oid = c.conrelid
+        \\JOIN pg_namespace n ON n.oid = t.relnamespace
+        \\WHERE c.contype = 'u' AND t.relname = ? AND n.nspname = current_schema()
+    );
+    defer q.deinit();
+    try q.bindText(table);
+    if (!try q.step()) return null;
+    return try q.getText(0);
+}
 
 const SYNC_CREATE_EXPRESSION_INDEXES_SQLITE = [_][]const u8{
     "CREATE INDEX IF NOT EXISTS idx_events_owner_extracted ON events (LOWER(json_extract(data, '$.owner')))",
@@ -744,6 +863,12 @@ pub fn createSyncIndexes(self: *Database) !void {
     for (SYNC_CREATE_NAMES_INDEXES) |sql| {
         self.exec(sql) catch |err| {
             std.log.err("create names index failed: {} [sql: {s}]", .{ err, sql });
+            if (first_err == null) first_err = err;
+        };
+    }
+    for (textIndexes(self)) |sql| {
+        self.exec(sql) catch |err| {
+            std.log.err("create text index failed: {} [sql: {s}]", .{ err, sql });
             if (first_err == null) first_err = err;
         };
     }
