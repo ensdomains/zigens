@@ -1,17 +1,19 @@
 //! Per-protocol "initial sync finished" marker that gates the GraphQL API.
 //!
-//! The indexer clears its protocol's row when it starts a bulk sync of a database
-//! that has never indexed anything, and sets it once the initial sync and its
-//! one-shot heals complete. The API runs in a separate process, so the flag lives in
-//! the database rather than in `Indexer.initial_sync_complete`. Created via
-//! `ensureSchema` (like finality_state), so it is not part of the drop-and-reindex
-//! base schema.
+//! The indexer clears its protocol's row when it starts a bulk sync while the gate is
+//! still closed, and sets it once the initial sync and its one-shot heals complete.
+//! `--backfill` clears the rows of the protocols it rebuilds for the length of the
+//! rebuild. The API runs in a separate process, so the flag lives in the database
+//! rather than in `Indexer.initial_sync_complete`. Created via `ensureSchema` (like
+//! finality_state), so it is not part of the drop-and-reindex base schema.
 //!
 //! What the gate is for: a FIRST index, where `sync_state` advances while entities
 //! are still buffered and the one-shot heals have not run — queries would see a
-//! half-built database. It deliberately does not close over a re-sync of an
-//! already-indexed database: that data is complete as of an older block, and
-//! `_coverage.stale` / `ensv2_coverage_stale` already say so.
+//! half-built database. It deliberately does not close over a database that is
+//! already serving: a re-sync is complete as of an older block, which
+//! `_coverage.stale` / `ensv2_coverage_stale` already say, and a protocol added to a
+//! shared database (a V1 indexer next to a live V2 one) has no rows to serve yet,
+//! so closing for it would take the complete protocol offline for its whole bulk sync.
 
 const std = @import("std");
 const zsys = @import("../utils/system.zig");
@@ -53,19 +55,30 @@ pub fn setSyncReady(db: *Database, protocol: models.Protocol, ready: bool) !void
 /// yet. Fall back to what is already indexed, the same way `_finality` degrades on an
 /// absent `finality_state`. A database that has never synced stays gated.
 pub fn isSyncReady(db: *Database) !bool {
-    var q = Query.init(db, "SELECT COUNT(*), COALESCE(MIN(ready), 0) FROM sync_readiness") catch
-        return everSynced(db);
+    var q = Query.init(db, GATE_SQL) catch return everSynced(db) catch false;
     defer q.deinit();
     // Postgres surfaces a missing relation at step, not at prepare.
-    const have_row = q.step() catch return everSynced(db);
-    if (!have_row or q.getInt64(0) == 0) return everSynced(db);
+    const have_row = q.step() catch return everSynced(db) catch false;
+    if (!have_row or q.getInt64(0) == 0) return everSynced(db) catch false;
     return q.getInt64(1) == 1;
 }
 
+/// The same verdict for the indexer, which decides from it whether to close the gate
+/// and so must not guess: every failed read is an error, never "closed". The indexer
+/// creates the table at startup, so a missing table is an error here too.
+pub fn syncGateOpen(db: *Database) !bool {
+    var q = try Query.init(db, GATE_SQL);
+    defer q.deinit();
+    if (!try q.step() or q.getInt64(0) == 0) return everSynced(db);
+    return q.getInt64(1) == 1;
+}
+
+const GATE_SQL = "SELECT COUNT(*), COALESCE(MIN(ready), 0) FROM sync_readiness";
+
 /// Whether any protocol has ever committed a block to this database.
-fn everSynced(db: *Database) bool {
-    return ((db.getSyncState(.v1) catch null) orelse 0) > 0 or
-        ((db.getSyncState(.v2) catch null) orelse 0) > 0;
+fn everSynced(db: *Database) !bool {
+    return ((try db.getSyncState(.v1)) orelse 0) > 0 or
+        ((try db.getSyncState(.v2)) orelse 0) > 0;
 }
 
 test "isSyncReady: closed until a protocol finishes, reopens only when all have" {
@@ -109,4 +122,20 @@ test "isSyncReady: an absent or empty marker falls back to what is already index
     // keeps a first bulk sync gated once sync_state starts advancing.
     try setSyncReady(&database, .v2, false);
     try std.testing.expect(!try isSyncReady(&database));
+}
+
+test "syncGateOpen: the isSyncReady verdict, with a failed read as an error" {
+    const a = std.testing.allocator;
+    var database = try Database.init(a, ":memory:");
+    defer database.deinit();
+
+    try std.testing.expect(!try syncGateOpen(&database));
+    try database.setSyncState(.v2, 12_345);
+    try std.testing.expect(try syncGateOpen(&database));
+    try setSyncReady(&database, .v1, false);
+    try std.testing.expect(!try syncGateOpen(&database));
+
+    try database.exec("DROP TABLE sync_readiness");
+    try std.testing.expect(try isSyncReady(&database));
+    try std.testing.expectError(error.PrepareFailed, syncGateOpen(&database));
 }

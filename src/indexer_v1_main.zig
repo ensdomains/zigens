@@ -127,12 +127,16 @@ pub fn main(init: std.process.Init) !void {
     switch (mode) {
         .backfill => {
             std.log.info("Running in --backfill mode: rebuilding V1 from the stored raw logs", .{});
+            // Close the GraphQL gate (storage/sync_readiness.zig) while V1 is cleared and
+            // rebuilt; it stays closed if the rebuild fails part-way.
+            try idx.database.setSyncReady(.v1, false);
             try idx.clearReplayStatus();
             // No accounts rebuild here: it would wipe the table a V2 indexer sharing this
             // database serves from. The replayed handlers re-record V1's observations, and
             // the combined binary's --backfill rebuilds accounts in full.
             try idx.replayEventsToRebuildNames();
             try idx.writeReplayStatus();
+            try idx.database.setSyncReady(.v1, true);
             std.log.info("Backfill complete. Exiting.", .{});
         },
         .index => {

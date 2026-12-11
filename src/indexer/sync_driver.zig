@@ -132,30 +132,25 @@ fn markSyncReady(self: *Indexer, protocols: []const models.Protocol, ready: bool
     return ok;
 }
 
-/// Whether this database has nothing worth serving yet — no protocol has ever
-/// committed a block. Only then does a bulk start close the GraphQL gate: closing it
-/// for a re-sync of an already-indexed database would take a complete API offline for
-/// the whole drop/sync/rebuild cycle, and `syncGapWantsIndexDrop` counts an RPC error
-/// at boot as a large gap, so one failed eth_blockNumber would be enough to do it.
-fn databaseNeverSynced(self: *Indexer, protocols: []const models.Protocol) !bool {
-    for (protocols) |protocol| {
-        if (((try self.database.getSyncState(protocol)) orelse 0) > 0) return false;
-    }
-    return true;
-}
-
-/// Close the GraphQL gate iff this database has never indexed anything. Returns false
-/// while the close is still owed, for the caller to retry before the next batch lands:
-/// either the read or the write failed. A failed read decides NOTHING — taking it for
-/// "never synced" is how a transient database error would gate a complete API behind a
-/// whole re-sync. `memo` keeps the answer once it arrives, so a retry that runs after
+/// Mark `protocols` not ready iff the GraphQL gate is closed already, i.e. this
+/// database is not serving anything yet: a first index, or a sibling indexer still in
+/// its own first sync, whose row this joins so the gate waits for both. A bulk start
+/// against a database that IS serving leaves the gate open. Closing it there would take
+/// a complete API offline for the whole drop/sync/rebuild cycle of a re-sync (and
+/// `syncGapWantsIndexDrop` counts an RPC error at boot as a large gap), or for the whole
+/// bulk sync of a protocol added next to a live one.
+///
+/// Returns false while the close is still owed, for the caller to retry before the
+/// next batch lands: either the read or the write failed. A failed read decides
+/// NOTHING — taking it for "closed" is how a transient database error would gate a
+/// complete API. `memo` keeps the answer once it arrives, so a retry that runs after
 /// sync_state has advanced cannot abandon a close this run still owes.
-fn closeSyncGateIfUnindexed(self: *Indexer, protocols: []const models.Protocol, memo: *?bool) bool {
+pub fn closeSyncGateIfNotServing(self: *Indexer, protocols: []const models.Protocol, memo: *?bool) bool {
     if (memo.* == null) {
-        memo.* = databaseNeverSynced(self, protocols) catch |err| {
-            std.log.warn("Cannot tell whether this database has ever synced ({}); leaving the GraphQL gate as it is for now", .{err});
+        memo.* = !(self.database.syncGateOpen() catch |err| {
+            std.log.warn("Cannot read the GraphQL gate ({}); leaving it as it is for now", .{err});
             return false;
-        };
+        });
     }
     if (!memo.*.?) return true;
     return markSyncReady(self, protocols, false);
@@ -172,12 +167,12 @@ pub fn start(self: *Indexer) !void {
     };
 
     // Drop non-essential indexes for faster bulk inserts during initial sync
-    var sync_gate_never_synced: ?bool = null;
+    var sync_gate_was_closed: ?bool = null;
     var sync_gate_close_owed = false;
     if (!self.initial_sync_complete.load(.acquire) and
         syncGapWantsIndexDrop(self, &.{ .v1, .v2 }, self.v1_client))
     {
-        sync_gate_close_owed = !closeSyncGateIfUnindexed(self, &.{ .v1, .v2 }, &sync_gate_never_synced);
+        sync_gate_close_owed = !closeSyncGateIfNotServing(self, &.{ .v1, .v2 }, &sync_gate_was_closed);
         self.database.dropSyncIndexes() catch |err| {
             std.log.warn("Failed to drop sync indexes (non-fatal): {}", .{err});
         };
@@ -195,7 +190,7 @@ pub fn start(self: *Indexer) !void {
         // sync_state is what the fallback in storage/sync_readiness.zig reads, so an
         // unwritten "not ready" row would open the gate mid-bulk-sync.
         if (sync_gate_close_owed and !self.initial_sync_complete.load(.acquire))
-            sync_gate_close_owed = !closeSyncGateIfUnindexed(self, &.{ .v1, .v2 }, &sync_gate_never_synced);
+            sync_gate_close_owed = !closeSyncGateIfNotServing(self, &.{ .v1, .v2 }, &sync_gate_was_closed);
 
         // Index V1 first (SQLite doesn't support concurrent writes from different threads)
         self.indexProtocol(.v1, self.v1_client) catch |err| {
@@ -380,13 +375,13 @@ pub fn startSingleProtocol(self: *Indexer, protocol: models.Protocol) !void {
     // Drop non-essential indexes for faster bulk inserts during initial sync,
     // unless another protocol is already live in this database: the indexes are
     // shared, so dropping them would stall its indexer and API until we finish.
-    var sync_gate_never_synced: ?bool = null;
+    var sync_gate_was_closed: ?bool = null;
     var sync_gate_close_owed = false;
     if (!self.initial_sync_complete.load(.acquire) and
         syncGapWantsIndexDrop(self, &.{protocol}, client))
     {
         self.bulk_sync = true;
-        sync_gate_close_owed = !closeSyncGateIfUnindexed(self, &.{protocol}, &sync_gate_never_synced);
+        sync_gate_close_owed = !closeSyncGateIfNotServing(self, &.{protocol}, &sync_gate_was_closed);
         if (liveSiblingProtocol(self, protocol)) |sibling| {
             std.log.info("{s} is live in this database - keeping shared indexes for the {s} bulk sync", .{ sibling.toString(), protocol.toString() });
             self.database.ensureSyncPathIndexes();
@@ -407,7 +402,7 @@ pub fn startSingleProtocol(self: *Indexer, protocol: models.Protocol) !void {
         // See the combined loop: an unwritten "not ready" row would open the gate
         // mid-bulk-sync once sync_state advances.
         if (sync_gate_close_owed and !self.initial_sync_complete.load(.acquire))
-            sync_gate_close_owed = !closeSyncGateIfUnindexed(self, &.{protocol}, &sync_gate_never_synced);
+            sync_gate_close_owed = !closeSyncGateIfNotServing(self, &.{protocol}, &sync_gate_was_closed);
 
         if (self.indexProtocol(protocol, client)) |_| {
             watchdog.recordSuccess();

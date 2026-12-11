@@ -470,10 +470,11 @@ pub fn handleHealthCheck(self: *Server, conn: http_util.Conn) !void {
 }
 
 /// Readiness: can this node actually serve queries? Acquires a pool session and does a
-/// trivial read; returns 503 when the DB is unreachable so a load balancer routes traffic
-/// away. Staleness is surfaced as a `stale` flag (api/common.coverageStale), not a 503,
-/// so a node that is merely a little behind keeps serving instead of flapping out of
-/// rotation.
+/// trivial read; returns 503 when the DB is unreachable, or while the GraphQL sync gate
+/// is closed (storage/sync_readiness.zig) and /graphql would answer 503 anyway, so a
+/// load balancer routes traffic away. Staleness is surfaced as a `stale` flag
+/// (api/common.coverageStale), not a 503, so a node that is merely a little behind keeps
+/// serving instead of flapping out of rotation.
 pub fn handleReadiness(self: *Server, conn: http_util.Conn) !void {
     // BEFORE the acquire below: syncReady may itself check out a session, and a
     // one-session pool (DATABASE_POOL_SIZE=1, or SQLite `:memory:`) would park it
@@ -494,9 +495,13 @@ pub fn handleReadiness(self: *Server, conn: http_util.Conn) !void {
     const safe_num: ?u64 = if (safe) |sp| sp.number else null;
     const stale = api_common.coverageStale(v1, v2, safe_num, database.stale_after_seconds, zsys.timestamp());
 
-    // sync_ready is the GraphQL gate (storage/sync_readiness.zig): false means
-    // /graphql answers 503 even though this endpoint and /health are fine.
-    const body = try std.fmt.allocPrint(self.allocator, "{{\"status\":\"ready\",\"indexed_head\":{d},\"safe\":{d},\"stale\":{s},\"sync_ready\":{s}}}", .{ head, safe_num orelse 0, if (stale) "true" else "false", if (sync_ready) "true" else "false" });
+    if (!sync_ready) {
+        const body = try std.fmt.allocPrint(self.allocator, "{{\"status\":\"not_ready\",\"reason\":\"sync_in_progress\",\"indexed_head\":{d}}}", .{head});
+        defer self.allocator.free(body);
+        return self.sendJsonResponse(conn, 503, body);
+    }
+
+    const body = try std.fmt.allocPrint(self.allocator, "{{\"status\":\"ready\",\"indexed_head\":{d},\"safe\":{d},\"stale\":{s}}}", .{ head, safe_num orelse 0, if (stale) "true" else "false" });
     defer self.allocator.free(body);
     try self.sendJsonResponse(conn, 200, body);
 }

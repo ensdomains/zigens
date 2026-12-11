@@ -138,6 +138,9 @@ pub fn main(init: std.process.Init) !void {
 
     if (mode == .backfill) {
         std.log.info("Running in --backfill mode: rebuilding V2 projections from stored events", .{});
+        // Close the GraphQL gate (storage/sync_readiness.zig) while V2 is cleared and
+        // rebuilt; it stays closed if the rebuild fails part-way.
+        try idx.database.setSyncReady(.v2, false);
         try idx.clearReplayStatus();
         try idx.replayV2NamesCore();
         try idx.replayV2RecordsCore();
@@ -147,6 +150,7 @@ pub fn main(init: std.process.Init) !void {
         try idx.replayV2AliasesCore(); // after names + registries (needs the rebuilt registry_entries mirror)
         try idx.replayAccountsCore();
         try idx.writeReplayStatus();
+        try idx.database.setSyncReady(.v2, true);
         std.log.info("Backfill complete. Exiting.", .{});
         return;
     }

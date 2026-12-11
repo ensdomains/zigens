@@ -1943,3 +1943,67 @@ test "the init-gap heal ledger covers V1 resolvers: a seeded target is due, and 
     try database.recordHealTargetSuccess(discovery_backfill.RESOLVER_HEAL_TASK, .v1, resolver);
     try std.testing.expect(!idx.hasDueInitGapHeals(.v1));
 }
+
+test "a bulk start closes the GraphQL gate only while the database is not serving" {
+    const F = LegacyRegistryFixture;
+    const sync_driver = @import("indexer/sync_driver.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+
+    // A first index closes it, and a sibling starting its own first sync joins the
+    // closed gate, so GraphQL waits for both.
+    {
+        var database = try F.db_mod.Database.init(allocator, ":memory:");
+        defer database.deinit();
+        var idx = F.indexer(allocator, threaded.io(), &database) catch return;
+        defer idx.deinit();
+
+        var v2_memo: ?bool = null;
+        try std.testing.expect(sync_driver.closeSyncGateIfNotServing(&idx, &.{.v2}, &v2_memo));
+        try database.setSyncState(.v2, 100);
+        var v1_memo: ?bool = null;
+        try std.testing.expect(sync_driver.closeSyncGateIfNotServing(&idx, &.{.v1}, &v1_memo));
+        try database.setSyncReady(.v2, true);
+        try std.testing.expect(!try database.isSyncReady());
+        try database.setSyncReady(.v1, true);
+        try std.testing.expect(try database.isSyncReady());
+    }
+
+    // A V1 indexer added next to a live V2 one leaves the gate open, both when V2 has
+    // marked itself ready and when an older build never wrote a row.
+    inline for (.{ true, false }) |v2_row| {
+        var database = try F.db_mod.Database.init(allocator, ":memory:");
+        defer database.deinit();
+        var idx = F.indexer(allocator, threaded.io(), &database) catch return;
+        defer idx.deinit();
+
+        try database.setSyncState(.v2, 26_000_000);
+        if (v2_row) try database.setSyncReady(.v2, true);
+        var memo: ?bool = null;
+        try std.testing.expect(sync_driver.closeSyncGateIfNotServing(&idx, &.{.v1}, &memo));
+        try std.testing.expect(try database.isSyncReady());
+    }
+
+    // A failed read decides nothing: the close stays owed and the gate untouched, and
+    // the retry reads the gate again.
+    {
+        var database = try F.db_mod.Database.init(allocator, ":memory:");
+        defer database.deinit();
+        var idx = F.indexer(allocator, threaded.io(), &database) catch return;
+        defer idx.deinit();
+
+        try database.exec("DROP TABLE sync_readiness");
+        var memo: ?bool = null;
+        try std.testing.expect(!sync_driver.closeSyncGateIfNotServing(&idx, &.{.v2}, &memo));
+        try std.testing.expect(memo == null);
+
+        try @import("storage/sync_readiness.zig").ensureSchema(&database);
+        try std.testing.expect(sync_driver.closeSyncGateIfNotServing(&idx, &.{.v2}, &memo));
+        try std.testing.expect(memo.?);
+        try database.setSyncState(.v2, 100);
+        try std.testing.expect(!try database.isSyncReady());
+    }
+}

@@ -590,6 +590,7 @@ pub const Database = struct {
     pub const getFinality = finality.getFinality;
     pub const setSyncReady = sync_readiness.setSyncReady;
     pub const isSyncReady = sync_readiness.isSyncReady;
+    pub const syncGateOpen = sync_readiness.syncGateOpen;
     pub const rollbackToBlock = sync.rollbackToBlock;
     pub const pruneOldBlockHashes = sync.pruneOldBlockHashes;
     pub const checkIntegrity = sync.checkIntegrity;
