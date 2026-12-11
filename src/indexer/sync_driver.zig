@@ -613,8 +613,7 @@ pub fn rollbackToLastValidBlock(self: *Indexer, protocol: models.Protocol, clien
 /// deployment block. Everything reasoning about "where does V1 begin" must use
 /// this, not v1_deployment_block, or the 2017-2019 era is silently skipped.
 pub fn v1EraStart(self: *Indexer) u64 {
-    const temp = self.config.v1_contracts.temp_registrar_start_block;
-    return if (temp > 0) temp else self.config.v1_contracts.v1_deployment_block;
+    return Indexer.eraStart(self.config, .v1);
 }
 
 pub fn indexProtocol(self: *Indexer, protocol: models.Protocol, client: *rpc.Client) !void {
