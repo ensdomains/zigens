@@ -72,6 +72,26 @@ const conflict_keys = std.StaticStringMap([]const []const u8).initComptime(.{
     .{ "sync_readiness", &[_][]const u8{"protocol"} },
 });
 
+/// Postgres spelling of the conflict-target columns that hold unbounded user text
+/// (record keys, alias names). A btree entry caps at ~2.7 KB there, so the schema
+/// indexes sha256 of the text instead (tools/gen_pg_schema.py UNIQUE_OVERRIDES), and
+/// the ON CONFLICT target must name that exact expression for Postgres to pick the
+/// index (ens_text_sha256 is the schema's IMMUTABLE wrapper, see schema.zig). SQLite
+/// ignores conflict targets, so it keeps the plain columns.
+const pg_hashed_conflict_cols = std.StaticStringMap([]const u8).initComptime(.{
+    .{ "resolver_texts.key", "ens_text_sha256(\"key\")" },
+    .{ "resolver_datas.key", "ens_text_sha256(\"key\")" },
+    .{ "resolver_aliases.from_name", "ens_text_sha256(\"from_name\")" },
+});
+
+/// The Postgres expression standing in for `col` in `table`'s ON CONFLICT target,
+/// or null when the column is indexed as itself.
+pub fn pgConflictExpr(table: []const u8, col: []const u8) ?[]const u8 {
+    var buf: [96]u8 = undefined;
+    const key = std.fmt.bufPrint(&buf, "{s}.{s}", .{ table, col }) catch return null;
+    return pg_hashed_conflict_cols.get(key);
+}
+
 /// The conflict-key columns for `table`, or null if the table is not a known
 /// upsert target (callers turn this into `error.UnknownUpsertTable`).
 pub fn conflictColsFor(table: []const u8) ?[]const []const u8 {

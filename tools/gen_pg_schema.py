@@ -43,6 +43,80 @@ FORBIDDEN = [
 ]
 
 
+# Postgres caps a btree entry at ~2.7 KB, and ENS labels, names and record keys
+# are unbounded user input (mainnet block 12953065 registers a 39 KB .eth label).
+# Indexes over such columns therefore take a Postgres-specific form:
+#   - hash indexes for the equality lookups they serve (no entry-size limit; the
+#     planner rechecks the column, so a hash collision costs a comparison);
+#   - a 256-char prefix in the one composite the subdomain pager orders by, which
+#     names_read orders by `left(name, 256), name` so the index still applies;
+#   - sha256 of the text inside UNIQUE keys, as a unique expression index whose
+#     exact expression storage/schema_keys.zig repeats as the ON CONFLICT target.
+#     Index expressions must be IMMUTABLE and convert_to() is only STABLE, so the
+#     hash goes through ens_text_sha256(), a SQL function declared IMMUTABLE: with
+#     the database encoding fixed at UTF8 its result cannot change.
+# storage/schema.zig carries the same DDL for the bulk-sync rebuild and for the
+# in-place upgrade of existing databases; keep the three in step.
+TEXT_SHA256_FUNCTION = (
+    "CREATE OR REPLACE FUNCTION ens_text_sha256(text) RETURNS bytea\n"
+    "LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE\n"
+    "RETURN sha256(convert_to($1, 'UTF8'));\n\n"
+)
+
+INDEX_OVERRIDES = {
+    "idx_names_name": "CREATE INDEX IF NOT EXISTS idx_names_name ON names USING hash (name);",
+    "idx_names_label": "CREATE INDEX IF NOT EXISTS idx_names_label ON names USING hash (label);",
+    "idx_names_parent_name": "CREATE INDEX IF NOT EXISTS idx_names_parent_name ON names USING hash (parent_name);",
+    "idx_names_parent_name_name": "CREATE INDEX IF NOT EXISTS idx_names_parent_name_name ON names (parent_name, left(name, 256), protocol);",
+    "idx_names_subdomain_count": (
+        "CREATE INDEX IF NOT EXISTS idx_names_subdomain_count\n"
+        "ON names USING hash (parent_name)\n"
+        "WHERE is_reachable = 1\n"
+        "  AND NOT (owner = '0x0000000000000000000000000000000000000000'\n"
+        "       AND resolver = '0x0000000000000000000000000000000000000000');"
+    ),
+    "idx_events_name": "CREATE INDEX IF NOT EXISTS idx_events_name ON events USING hash (name);",
+    "idx_event_attributions_name": "CREATE INDEX IF NOT EXISTS idx_event_attributions_name ON event_attributions USING hash (name);",
+    "idx_v1_labels_label": "CREATE INDEX IF NOT EXISTS idx_v1_labels_label ON v1_labels USING hash (label);",
+    "idx_resolver_texts_key": "CREATE INDEX IF NOT EXISTS idx_resolver_texts_key ON resolver_texts USING hash (key);",
+    "idx_name_history_protocol_name": "CREATE INDEX IF NOT EXISTS idx_name_history_protocol_name ON name_history USING hash (name);",
+}
+
+# table -> (its SQLite UNIQUE constraint, the Postgres unique expression index)
+UNIQUE_OVERRIDES = {
+    "resolver_texts": (
+        "UNIQUE(protocol, resolver, namehash, key)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_resolver_texts_key ON resolver_texts (protocol, resolver, namehash, ens_text_sha256(key));",
+    ),
+    "resolver_datas": (
+        "UNIQUE(protocol, resolver, namehash, key)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_resolver_datas_key ON resolver_datas (protocol, resolver, namehash, ens_text_sha256(key));",
+    ),
+    "resolver_aliases": (
+        "UNIQUE(resolver, from_name)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_resolver_aliases_from_name ON resolver_aliases (resolver, ens_text_sha256(from_name));",
+    ),
+}
+
+
+def apply_text_index_overrides(sql: str, label: str) -> str:
+    sql = TEXT_SHA256_FUNCTION + sql
+    for name, pg_stmt in INDEX_OVERRIDES.items():
+        pat = re.compile(r"CREATE INDEX IF NOT EXISTS " + re.escape(name) + r"\s+ON [^;]*;", re.S)
+        sql, n = pat.subn(pg_stmt, sql)
+        if n != 1:
+            sys.exit(f"gen_pg_schema: expected exactly one {name} in {label}, found {n}")
+    for table, (constraint, pg_index) in UNIQUE_OVERRIDES.items():
+        pat = re.compile(
+            r"(CREATE TABLE IF NOT EXISTS " + re.escape(table) + r" \(.*?),\n  " + re.escape(constraint) + r"\n\);",
+            re.S,
+        )
+        sql, n = pat.subn(lambda m: m.group(1) + "\n);\n\n" + pg_index, sql)
+        if n != 1:
+            sys.exit(f"gen_pg_schema: expected exactly one {constraint} on {table} in {label}, found {n}")
+    return sql
+
+
 def transpile(sql: str) -> str:
     # 1. rowid-alias PK: must run before the generic INTEGER -> BIGINT.
     sql = re.sub(r"\bINTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT\b", "BIGSERIAL PRIMARY KEY", sql)
@@ -79,6 +153,8 @@ def guard(sql: str, label: str) -> None:
 def process(src: pathlib.Path, dst: pathlib.Path) -> int:
     sql = src.read_text()
     out = transpile(sql)
+    if src.name == "schema.sql":
+        out = apply_text_index_overrides(out, str(src))
     guard(out, str(src))
     # Parity: same number of CREATE TABLE statements.
     n_src = len(re.findall(r"CREATE TABLE", sql, re.I))

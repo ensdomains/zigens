@@ -939,6 +939,13 @@ pub fn hasDirectSubdomains(db: *Database, parent_name: []const u8) !bool {
     return try q.step();
 }
 
+/// One page of a parent's children in name order. Postgres orders by the 256-char
+/// prefix first because that is what idx_names_parent_name_name holds there: a
+/// btree entry caps at ~2.7 KB and names are unbounded (schema.zig TEXT_INDEXES_PG),
+/// so the index covers `left(name, 256)` and the full name only breaks ties.
+const SQL_SUBDOMAINS_PAGE_SQLITE = SQL_SELECT_NAMES_SHORT ++ " WHERE is_reachable = 1 AND is_normalized = 1 AND parent_name = ?" ++ SUBDOMAIN_GC_FILTER ++ " ORDER BY name, protocol LIMIT ? OFFSET ?";
+const SQL_SUBDOMAINS_PAGE_PG = SQL_SELECT_NAMES_SHORT ++ " WHERE is_reachable = 1 AND is_normalized = 1 AND parent_name = ?" ++ SUBDOMAIN_GC_FILTER ++ " ORDER BY left(name, 256), name, protocol LIMIT ? OFFSET ?";
+
 /// Get direct subdomains of a name with pagination. Unreachable rows
 /// (orphans of a subregistry repoint) AND fully-burned rows (owner=0 AND
 /// resolver=0, mirroring subgraph's GC deletion criteria) are filtered out
@@ -947,7 +954,7 @@ pub fn hasDirectSubdomains(db: *Database, parent_name: []const u8) !bool {
 /// requires direct namehash lookup).
 pub fn getSubdomains(db: *Database, parent_name_arg: []const u8, skip: u32, limit: u32) ![]models.Name {
     try db.namesBarrier();
-    var q = try Query.initCached(db, SQL_SELECT_NAMES_SHORT ++ " WHERE is_reachable = 1 AND is_normalized = 1 AND parent_name = ?" ++ SUBDOMAIN_GC_FILTER ++ " ORDER BY name, protocol LIMIT ? OFFSET ?");
+    var q = try Query.initCached(db, if (db.isPostgres()) SQL_SUBDOMAINS_PAGE_PG else SQL_SUBDOMAINS_PAGE_SQLITE);
     defer q.deinit();
 
     try q.bindText(parent_name_arg);
@@ -1013,7 +1020,7 @@ pub fn getSubdomainsForParentsPage(db: *Database, parent_names: []const []const 
                 if (i != 0) try sql.append(scratch.allocator(), ',');
                 try sql.appendSlice(scratch.allocator(), "(?)");
             }
-            try sql.appendSlice(scratch.allocator(), ") SELECT n.* FROM v CROSS JOIN LATERAL (" ++ SQL_SELECT_NAMES_SHORT ++ " WHERE is_reachable = 1 AND is_normalized = 1 AND parent_name = v.p" ++ SUBDOMAIN_GC_FILTER ++ " ORDER BY name, protocol LIMIT ? OFFSET ?) n");
+            try sql.appendSlice(scratch.allocator(), ") SELECT n.* FROM v CROSS JOIN LATERAL (" ++ SQL_SELECT_NAMES_SHORT ++ " WHERE is_reachable = 1 AND is_normalized = 1 AND parent_name = v.p" ++ SUBDOMAIN_GC_FILTER ++ " ORDER BY left(name, 256), name, protocol LIMIT ? OFFSET ?) n");
             q = try Query.init(db, sql.items);
             errdefer q.deinit();
             for (chunk) |parent| try q.bindTextStatic(try arenaBindCopy(scratch.allocator(), parent));

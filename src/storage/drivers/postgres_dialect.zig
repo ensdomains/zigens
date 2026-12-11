@@ -8,6 +8,7 @@
 //! driver renumbers them to Postgres `$N` here.
 const std = @import("std");
 const backend = @import("../backend.zig");
+const schema_keys = @import("../schema_keys.zig");
 
 fn appendQuotedIdent(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), ident: []const u8) !void {
     try buf.append(allocator, '"');
@@ -44,7 +45,7 @@ fn dialectUpsert(allocator: std.mem.Allocator, table: []const u8, cols: []const 
         try buf.appendSlice(allocator, if (value_exprs.len == 0) "?" else value_exprs[i]);
     }
     try buf.append(allocator, ')');
-    try appendOnConflict(allocator, &buf, cols, conflict_cols, action);
+    try appendOnConflict(allocator, &buf, table, cols, conflict_cols, action);
     return buf.toOwnedSlice(allocator);
 }
 
@@ -68,7 +69,7 @@ fn dialectUpsertMulti(allocator: std.mem.Allocator, table: []const u8, cols: []c
         }
         try buf.append(allocator, ')');
     }
-    try appendOnConflict(allocator, &buf, cols, conflict_cols, action);
+    try appendOnConflict(allocator, &buf, table, cols, conflict_cols, action);
     return buf.toOwnedSlice(allocator);
 }
 
@@ -85,18 +86,24 @@ fn dialectInsertSelect(allocator: std.mem.Allocator, table: []const u8, cols: []
     }
     try buf.appendSlice(allocator, ") ");
     try buf.appendSlice(allocator, select_body);
-    try appendOnConflict(allocator, &buf, cols, conflict_cols, action);
+    try appendOnConflict(allocator, &buf, table, cols, conflict_cols, action);
     return buf.toOwnedSlice(allocator);
 }
 
-fn appendOnConflict(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), cols: []const []const u8, conflict_cols: []const []const u8, action: backend.ConflictAction) !void {
+fn appendOnConflict(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), table: []const u8, cols: []const []const u8, conflict_cols: []const []const u8, action: backend.ConflictAction) !void {
     switch (action) {
         .ignore => try buf.appendSlice(allocator, " ON CONFLICT DO NOTHING"),
         .replace => {
             try buf.appendSlice(allocator, " ON CONFLICT (");
             for (conflict_cols, 0..) |c, i| {
                 if (i > 0) try buf.appendSlice(allocator, ", ");
-                try appendQuotedIdent(allocator, buf, c);
+                // Unbounded text inside a UNIQUE key is indexed as sha256(text) on
+                // Postgres; the target has to repeat that expression.
+                if (schema_keys.pgConflictExpr(table, c)) |expr| {
+                    try buf.appendSlice(allocator, expr);
+                } else {
+                    try appendQuotedIdent(allocator, buf, c);
+                }
             }
             try buf.appendSlice(allocator, ") DO ");
             // SET every non-conflict column to its EXCLUDED (proposed) value.

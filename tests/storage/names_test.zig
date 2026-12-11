@@ -13,6 +13,7 @@ const labelhash_fn = lib.labelhash;
 const events = lib.storage.events;
 const unknown_labels = lib.storage.unknown_labels;
 const names_storage = lib.storage.names;
+const Query = lib.storage.Query;
 
 // ============================================================================
 // REGISTRY OPERATIONS
@@ -1231,6 +1232,106 @@ test "updateV1RenewalExpiry: wrapped rows keep the grace-inclusive expiry" {
         var name = name_opt.?;
         defer name.deinit(allocator);
         try testing.expectEqual(@as(u64, 0), name.expiry);
+    }
+}
+
+test "unbounded user text fits every index: a 10 KB label, name, record key and alias" {
+    const allocator = testing.allocator;
+    const database = try helpers.createTestDatabase(allocator);
+    defer helpers.destroyTestDatabase(allocator, database);
+
+    // Mainnet block 12953065 registered a 39 KB .eth label. Postgres caps a btree
+    // entry at ~2.7 KB, so every index over a name, label or record key has to
+    // take a form without that limit there; SQLite passes this trivially.
+    const long = try allocator.alloc(u8, 10_000);
+    defer allocator.free(long);
+    @memset(long, 'z');
+    long[0] = 'a';
+    const full = try std.fmt.allocPrint(allocator, "{s}.eth", .{long});
+    defer allocator.free(full);
+    const child = try std.fmt.allocPrint(allocator, "sub.{s}", .{full});
+    defer allocator.free(child);
+
+    const parent = try mkExpiryName(allocator, full, .v1, 2000, false);
+    try database.insertName(parent);
+    var sub = try mkExpiryName(allocator, child, .v1, 0, false);
+    sub.parent_name = full;
+    sub.parent_namehash = parent.namehash;
+    try database.insertName(sub);
+
+    {
+        const sql = try database.upsertSql(allocator, "v1_labels", &.{ "token_id", "label", "namehash", "first_seen_block", "first_seen_tx", "source" }, .ignore);
+        defer allocator.free(sql);
+        var q = try Query.init(database, sql);
+        defer q.deinit();
+        try q.bindHash(parent.label_hash);
+        try q.bindText(long);
+        try q.bindHash(parent.namehash);
+        try q.bindInt64(12953065);
+        try q.bindHash(helpers.randomHash());
+        try q.bindTextStatic("controller");
+        try q.exec();
+    }
+    try events.insertEvent(database, .{
+        .protocol = .v1,
+        .event_type = .name_registered,
+        .block_number = 12953065,
+        .tx_hash = helpers.randomHash(),
+        .log_index = 0,
+        .contract_address = Address.zero,
+        .name = full,
+        .namehash = parent.namehash,
+        .data = "{}",
+        .timestamp = 1614800000,
+    });
+
+    // The subdomain pager orders by name; on Postgres that runs through the
+    // prefix form of idx_names_parent_name_name.
+    {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const page = try names_storage.getSubdomainsForParentsPage(database, &.{full}, 0, 10, arena.allocator());
+        try testing.expectEqual(@as(usize, 1), page.len);
+        try testing.expectEqualStrings(child, page[0].name.?);
+        const point = try database.getSubdomains(full, 0, 10);
+        defer {
+            for (point) |*n| n.deinit(allocator);
+            allocator.free(point);
+        }
+        try testing.expectEqual(@as(usize, 1), point.len);
+    }
+
+    // Record keys sit inside UNIQUE keys: the upsert's conflict target must find
+    // the sha256 index, so a second write replaces rather than duplicates or fails.
+    const resolvers = lib.storage.resolvers;
+    const resolver_records = lib.storage.resolver_records;
+    try resolvers.storeResolverText(database, parent.namehash, helpers.TEST_RESOLVER, long, "first", .v1, 100, helpers.randomHash(), 1614800000);
+    try resolvers.storeResolverText(database, parent.namehash, helpers.TEST_RESOLVER, long, "second", .v1, 101, helpers.randomHash(), 1614800001);
+    {
+        const value = (try resolvers.getTextRecord(database, helpers.TEST_RESOLVER, parent.namehash, long)) orelse return error.TestUnexpectedResult;
+        defer allocator.free(value);
+        try testing.expectEqualStrings("second", value);
+        const keys = try resolvers.getTextRecordKeys(database, helpers.TEST_RESOLVER, parent.namehash);
+        defer {
+            for (keys) |k| allocator.free(k);
+            allocator.free(keys);
+        }
+        try testing.expectEqual(@as(usize, 1), keys.len);
+    }
+    try resolver_records.storeResolverData(database, parent.namehash, helpers.TEST_RESOLVER, long, "0x01", .v1, 100, helpers.randomHash(), 1614800000);
+    try resolver_records.storeResolverData(database, parent.namehash, helpers.TEST_RESOLVER, long, "0x02", .v1, 101, helpers.randomHash(), 1614800001);
+    {
+        const value = (try resolver_records.getDataRecord(database, helpers.TEST_RESOLVER, parent.namehash, long)) orelse return error.TestUnexpectedResult;
+        defer allocator.free(value);
+        try testing.expectEqualStrings("0x02", value);
+    }
+    try resolvers.storeResolverAlias(database, helpers.TEST_RESOLVER, full, "first.eth", .v1, 100, helpers.randomHash(), 1614800000);
+    try resolvers.storeResolverAlias(database, helpers.TEST_RESOLVER, full, "second.eth", .v1, 101, helpers.randomHash(), 1614800001);
+    {
+        const rows = try resolvers.getResolverAliasesForResolvers(database, &.{helpers.TEST_RESOLVER});
+        defer resolvers.freeResolverAliasRows(allocator, rows);
+        try testing.expectEqual(@as(usize, 1), rows.len);
+        try testing.expectEqualStrings("second.eth", rows[0].to_name);
     }
 }
 
