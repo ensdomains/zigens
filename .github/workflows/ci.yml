@@ -2,6 +2,7 @@ name: CI
 
 on:
   push:
+    branches: [staging, mainnet, mainnet-v1]
   pull_request:
 
 # Cancel superseded runs on the same ref to save CI minutes.
@@ -21,27 +22,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install libsqlite3-dev
-        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+      - name: Ensure libsqlite3-dev
+        run: dpkg -s libsqlite3-dev >/dev/null 2>&1 || sudo apt-get install -y --no-install-recommends libsqlite3-dev
 
       - name: Install Zig ${{ env.ZIG_VERSION }}
-        run: |
-          set -euo pipefail
-          curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" -o /tmp/zig.tar.xz
-          sudo mkdir -p /opt/zig
-          sudo tar -xJf /tmp/zig.tar.xz -C /opt/zig --strip-components=1
-          echo "/opt/zig" >> "$GITHUB_PATH"
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
 
       - name: Zig version
         run: zig version
-
-      - name: Cache Zig global cache
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/zig
-          key: zig-${{ env.ZIG_VERSION }}-${{ runner.os }}-${{ hashFiles('build.zig.zon') }}
-          restore-keys: |
-            zig-${{ env.ZIG_VERSION }}-${{ runner.os }}-
 
       # `zig build` also regenerates src/api/introspection.json and the Postgres
       # schema. Building here catches compile errors in every binary.
@@ -95,24 +85,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install libsqlite3-dev
-        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+      - name: Ensure libsqlite3-dev
+        run: dpkg -s libsqlite3-dev >/dev/null 2>&1 || sudo apt-get install -y --no-install-recommends libsqlite3-dev
 
       - name: Install Zig ${{ env.ZIG_VERSION }}
-        run: |
-          set -euo pipefail
-          curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" -o /tmp/zig.tar.xz
-          sudo mkdir -p /opt/zig
-          sudo tar -xJf /tmp/zig.tar.xz -C /opt/zig --strip-components=1
-          echo "/opt/zig" >> "$GITHUB_PATH"
-
-      - name: Cache Zig global cache
-        uses: actions/cache@v4
+        uses: mlugg/setup-zig@v2
         with:
-          path: ~/.cache/zig
-          key: zig-${{ env.ZIG_VERSION }}-${{ runner.os }}-${{ hashFiles('build.zig.zon') }}
-          restore-keys: |
-            zig-${{ env.ZIG_VERSION }}-${{ runner.os }}-
+          version: ${{ env.ZIG_VERSION }}
 
       # These lanes share ONE Postgres database, so their test binaries must run
       # serially (-j1). In parallel they race on schema bootstrap — concurrent
