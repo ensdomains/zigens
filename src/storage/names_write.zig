@@ -286,10 +286,13 @@ pub fn updateNameExpiry(db: *Database, namehash: Hash, expiry: u64) !void {
 /// The `> 0` guard preserves the safeU64ToI64 never-expires sentinel (0) — grace
 /// must not turn it into a 1970 expiry. The protocol predicate keeps a
 /// same-namehash V2 row from being stomped (names is UNIQUE(protocol, namehash)).
+/// The parameters are cast because Postgres types an untyped `?` by the literal it
+/// meets (`0`, `7776000`: 32-bit integer), and a renewal past 2038 then fails with
+/// "out of range for type integer" even though the column is BIGINT.
 pub fn updateV1RenewalExpiry(db: *Database, namehash: Hash, expires: u64) !void {
     try db.namesBarrier();
     try reorg_undo.captureWhere(db, "names", "U", "namehash = ? AND protocol = 'v1'", .{namehash});
-    var q = try Query.initCached(db, "UPDATE names SET expiry = CASE WHEN is_wrapped = 1 AND ? > 0 THEN ? + 7776000 ELSE ? END, updated_at = ? WHERE namehash = ? AND protocol = 'v1'");
+    var q = try Query.initCached(db, "UPDATE names SET expiry = CASE WHEN is_wrapped = 1 AND CAST(? AS BIGINT) > 0 THEN CAST(? AS BIGINT) + 7776000 ELSE CAST(? AS BIGINT) END, updated_at = ? WHERE namehash = ? AND protocol = 'v1'");
     defer q.deinit();
 
     // Within 90d of i64 max the grace addition would overflow (PG errors,
