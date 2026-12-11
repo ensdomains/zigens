@@ -660,6 +660,8 @@ pub const Indexer = struct {
     pub const backfillPreMigrationNames = backfill_mod.backfillPreMigrationNames;
     pub const backfillUnknownLabels = backfill_mod.backfillUnknownLabels;
     pub const backfillMissingEth2LDNames = backfill_mod.backfillMissingEth2LDNames;
+    pub const healEth2LDPlaceholder = backfill_mod.healEth2LDPlaceholder;
+    pub const healEth2LDPlaceholders = backfill_mod.healEth2LDPlaceholders;
     pub const relinkMigratedV2Names = backfill_mod.relinkMigratedV2Names;
 
     // Shared utility functions (extracted to utils.zig)

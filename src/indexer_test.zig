@@ -2007,3 +2007,84 @@ test "a bulk start closes the GraphQL gate only while the database is not servin
         try std.testing.expect(!try database.isSyncReady());
     }
 }
+
+test "a .eth name known only by its hash takes its label from a renewal, down to its subnames" {
+    const F = LegacyRegistryFixture;
+    const R = WrapperRenewalFixture;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    var database = try F.db_mod.Database.init(allocator, ":memory:");
+    defer database.deinit();
+    var idx = F.indexer(allocator, threaded.io(), &database) catch return;
+    defer idx.deinit();
+
+    const legacy = idx.config.v1_contracts.old_ens_registry;
+    const controller = try F.Address.fromHex(R.LEGACY_CONTROLLER);
+    const owner = try F.Address.fromHex("0x1111111111111111111111111111111111111111");
+    const eth = try F.hash_mod.namehash(allocator, "eth");
+    const labels = [_][]const u8{ "auctioned", "bulked" };
+
+    // Auction-era names the legacy registry created before any event named them, each
+    // with a subname two levels deep and a registration without a label.
+    var nodes: [labels.len][3]F.Hash = undefined;
+    for (labels, 0..) |label, i| {
+        nodes[i][0] = try F.hash_mod.namehash(allocator, try std.fmt.allocPrint(allocator, "{s}.eth", .{label}));
+        nodes[i][1] = try F.hash_mod.namehash(allocator, try std.fmt.allocPrint(allocator, "sub.{s}.eth", .{label}));
+        nodes[i][2] = try F.hash_mod.namehash(allocator, try std.fmt.allocPrint(allocator, "deep.sub.{s}.eth", .{label}));
+        try F.newOwner(&idx, allocator, legacy, eth, label, owner, 4_000_000);
+        try F.newOwner(&idx, allocator, legacy, nodes[i][0], "sub", owner, 4_000_001);
+        try F.newOwner(&idx, allocator, legacy, nodes[i][1], "deep", owner, 4_000_002);
+        try database.insertRegistration(.v1, nodes[i][0], "[placeholder]", "eth", owner, 1_500_000_000, null, 4_000_000, F.Hash.zero, @intCast(i), .name_registered);
+
+        var row = try F.row(&database, nodes[i][0]);
+        defer row.deinit(database.allocator);
+        try std.testing.expect(row.label.?[0] == '[');
+    }
+
+    const Check = struct {
+        fn healed(db: *F.db_mod.Database, a: std.mem.Allocator, label: []const u8, chain: [3]F.Hash) !void {
+            const full = try std.fmt.allocPrint(a, "{s}.eth", .{label});
+            var parent_name: []const u8 = "eth";
+            for (chain, 0..) |node, depth| {
+                var row = try F.row(db, node);
+                defer row.deinit(db.allocator);
+                if (depth == 0) {
+                    try std.testing.expectEqualStrings(label, row.label.?);
+                    try std.testing.expectEqualStrings(full, row.name.?);
+                } else {
+                    try std.testing.expect(std.mem.endsWith(u8, row.name.?, full));
+                }
+                try std.testing.expectEqualStrings(parent_name, row.parent_name.?);
+                parent_name = try a.dupe(u8, row.name.?);
+            }
+            var q = try F.db_mod.Query.init(db, "SELECT label_name FROM registrations WHERE protocol = 'v1' AND namehash = ?");
+            defer q.deinit();
+            try q.bindHash(chain[0]);
+            try std.testing.expect(try q.step());
+            try std.testing.expectEqualStrings(label, q.getTextSlice(0) orelse "");
+        }
+    };
+
+    // Near the tip, the renewal heals the name as it arrives.
+    try F.Indexer.handleV1ETHControllerNameRenewed(&idx, .v1, try R.renewedLog(allocator, controller, labels[0], R.LEASE_EXPIRES));
+    try Check.healed(&database, allocator, labels[0], nodes[0]);
+
+    // During a bulk sync it only records the label; the post-sync pass heals the name.
+    idx.write_buffer.active = true;
+    try F.Indexer.handleV1ETHControllerNameRenewed(&idx, .v1, try R.renewedLog(allocator, controller, labels[1], R.LEASE_EXPIRES));
+    idx.write_buffer.active = false;
+    {
+        var row = try F.row(&database, nodes[1][0]);
+        defer row.deinit(database.allocator);
+        try std.testing.expect(row.label.?[0] == '[');
+    }
+    try idx.healEth2LDPlaceholders();
+    try Check.healed(&database, allocator, labels[1], nodes[1]);
+
+    try idx.healEth2LDPlaceholders();
+    try Check.healed(&database, allocator, labels[0], nodes[0]);
+    try Check.healed(&database, allocator, labels[1], nodes[1]);
+}

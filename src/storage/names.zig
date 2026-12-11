@@ -42,6 +42,7 @@ pub const updateV1WrapperRenewal = names_write.updateV1WrapperRenewal;
 pub const updateDomainExpiryIfGreater = names_write.updateDomainExpiryIfGreater;
 pub const materializePccDomainExpiry = names_write.materializePccDomainExpiry;
 pub const updateNameLabel = names_write.updateNameLabel;
+pub const renameDescendants = names_write.renameDescendants;
 pub const updateNameCreationDateIfEarlier = names_write.updateNameCreationDateIfEarlier;
 
 // Filter engine + filtered / list / count queries

@@ -671,6 +671,7 @@ pub const Database = struct {
     pub const getRegistrationCount = registrations.getRegistrationCount;
     pub const insertRegistration = registrations.insertRegistration;
     pub const updateRegistrationEconomics = registrations.updateRegistrationEconomics;
+    pub const fillRegistrationLabelName = registrations.fillRegistrationLabelName;
     pub const updateRegistrationExpiry = registrations.updateRegistrationExpiry;
     pub const updateRegistrationRegistrant = registrations.updateRegistrationRegistrant;
     pub const countRegistrationsBeforeCursor = registrations.countRegistrationsBeforeCursor;

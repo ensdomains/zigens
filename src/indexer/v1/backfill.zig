@@ -7,6 +7,7 @@ const Hash = @import("../../types/hash.zig").Hash;
 const Address = @import("../../types/address.zig").Address;
 const names_storage = @import("../../storage/names.zig");
 const v1_names = @import("../../utils/v1_names.zig");
+const ens_normalize = @import("../../utils/ens_normalize.zig");
 const json = @import("../../utils/json.zig");
 const LabelBackfill = @import("../label_backfill.zig").LabelBackfill;
 const Indexer = @import("../indexer.zig").Indexer;
@@ -225,7 +226,8 @@ pub fn backfillPreMigrationNames(self: *Indexer) !void {
 /// When BaseRegistrar NameRegistered fires before the ETH Controller event (cross-chunk race),
 /// the handler stores the event but skips name creation because the label isn't in v1_labels yet.
 /// Once the label is later resolved (by ETH Controller NameRegistered/NameRenewed), this function
-/// finds v1_labels entries without corresponding name records and creates them.
+/// finds v1_labels entries without corresponding name records and creates them, then
+/// heals the rows that exist but still hold a `[labelhash]` placeholder.
 pub fn backfillMissingEth2LDNames(self: *Indexer) !void {
     // Idempotent: rerun on every sync-complete to catch chunk-boundary races at the indexing head.
     std.log.info("Starting missing .eth 2LD names backfill...", .{});
@@ -380,6 +382,68 @@ pub fn backfillMissingEth2LDNames(self: *Indexer) !void {
     };
 
     std.log.info("Missing .eth 2LD backfill complete: found {d} labels without names, created {d} records", .{ total_found, created_count });
+
+    try healEth2LDPlaceholders(self);
+}
+
+/// Replace a `.eth` 2LD's `[labelhash]` placeholder with `label` and carry the new name
+/// down to its subnames and onto its registrations. A no-op unless the row exists and
+/// still holds a placeholder. The caller guarantees `namehash` is `label` under the
+/// root node. Returns whether it healed the row.
+pub fn healEth2LDPlaceholder(self: *Indexer, namehash: Hash, label: []const u8) !bool {
+    var existing = (try names_storage.getNameByNamehashAndProtocol(self.database, namehash, .v1)) orelse return false;
+    defer existing.deinit(self.allocator);
+    const current = existing.label orelse return false;
+    if (current.len == 0 or current[0] != '[') return false;
+
+    const full_name = try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ label, self.root_name });
+    defer self.allocator.free(full_name);
+    try names_storage.updateNameLabel(self.database, .v1, namehash, label, full_name, ens_normalize.nameIsNormalized(self.allocator, full_name));
+    _ = try names_storage.renameDescendants(self.database, self.allocator, .v1, namehash, full_name, ens_normalize.nameIsNormalized);
+    try self.database.fillRegistrationLabelName(.v1, namehash, label);
+    return true;
+}
+
+/// Heal every `.eth` 2LD that still holds a `[labelhash]` placeholder although
+/// v1_labels has its label. Only a controller registration and a NameWrapper wrap
+/// write a learned label onto an existing row, so a name whose label arrived some
+/// other way stayed a placeholder: an auction-era name known only by hash until a
+/// controller renewal named it, renewed during a bulk sync (which skips the live
+/// heal), or labelled by `backfillPreMigrationNames`, which only re-dates a row that
+/// already exists. Idempotent: a healed row drops out of the candidate set.
+pub fn healEth2LDPlaceholders(self: *Indexer) !void {
+    try self.database.namesBarrier();
+    var arena = std.heap.ArenaAllocator.init(self.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const Candidate = struct { namehash: Hash, label: []const u8 };
+    var candidates: std.ArrayList(Candidate) = .empty;
+    {
+        var q = try Query.init(self.database,
+            \\SELECT l.namehash, l.label
+            \\FROM v1_labels l
+            \\JOIN names n ON n.namehash = l.namehash AND n.protocol = 'v1'
+            \\WHERE substr(n.label, 1, 1) = '['
+        );
+        defer q.deinit();
+        while (try q.step()) {
+            const namehash = (try q.getHash(0)) orelse continue;
+            const label = q.getTextSlice(1) orelse continue;
+            if (!v1_names.computeChildNamehash(self.root_node, label).eql(namehash)) continue;
+            try candidates.append(a, .{ .namehash = namehash, .label = try a.dupe(u8, label) });
+        }
+    }
+    if (candidates.items.len == 0) return;
+
+    try self.database.beginTransaction();
+    errdefer self.database.rollbackTransaction();
+    var healed: usize = 0;
+    for (candidates.items) |c| {
+        if (try healEth2LDPlaceholder(self, c.namehash, c.label)) healed += 1;
+    }
+    try self.database.commitTransaction();
+    std.log.info("Healed {d} .eth 2LD placeholder name(s) from v1_labels", .{healed});
 }
 
 /// Apply the V1→V2 migration carry-over to V2 rows indexed before their V1 source row

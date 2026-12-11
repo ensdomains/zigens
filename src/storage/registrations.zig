@@ -130,6 +130,22 @@ pub fn updateRegistrationRegistrant(
 /// Silently a no-op if no row matches (controller event seen before
 /// registrar event — unexpected per typical V1/V2 ordering but harmless;
 /// debug-logged so it's still observable).
+/// Set the label preimage on a name's registrations that have none, once a later
+/// event (a controller renewal, or the post-sync heal) reveals it. The subgraph sets
+/// `Registration.labelName` from renewals the same way.
+pub fn fillRegistrationLabelName(db: *Database, protocol: models.Protocol, namehash: Hash, label_name: []const u8) !void {
+    try reorg_undo.captureWhere(db, "registrations", "U", "protocol = ? AND namehash = ? AND label_name IS NULL", .{ protocol, namehash });
+    var q = try db_module.Query.initCached(db,
+        \\UPDATE registrations SET label_name = ?
+        \\WHERE protocol = ? AND namehash = ? AND label_name IS NULL
+    );
+    defer q.deinit();
+    try q.bindText(label_name);
+    try q.bindTextStatic(protocol.toString());
+    try q.bindHash(namehash);
+    try q.exec();
+}
+
 pub fn updateRegistrationEconomics(
     db: *Database,
     protocol: models.Protocol,
