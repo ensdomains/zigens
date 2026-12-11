@@ -1655,6 +1655,9 @@ pub fn handleV1ETHControllerNameRenewed(self: *Indexer, protocol: models.Protoco
 
     // Populate the in-memory label cache
     try self.putCachedV1Label(label_hash_hex, name);
+    // A renewal can be the first event to reveal a `[labelhash].eth` name's label. Bulk
+    // sync leaves it to healEth2LDPlaceholders rather than flush the write buffer.
+    if (!self.write_buffer.active) _ = try self.healEth2LDPlaceholder(namehash, name);
 
     // A wrapped controller renews through NameWrapper.renew, which moves the wrapper expiry
     // to `expires` + 90d without emitting anything; this log is the only trace of it.
@@ -1745,6 +1748,9 @@ pub fn handleV1ETHControllerNameRenewedWithReferrer(self: *Indexer, protocol: mo
 
     // Populate the in-memory label cache.
     try self.putCachedV1Label(label_hash_hex, name);
+    // A renewal can be the first event to reveal a `[labelhash].eth` name's label. Bulk
+    // sync leaves it to healEth2LDPlaceholders rather than flush the write buffer.
+    if (!self.write_buffer.active) _ = try self.healEth2LDPlaceholder(namehash, name);
 
     // Suppress the event emit (BaseRegistrar is canonical). See legacy handler
     // above for the full rationale.
@@ -1826,6 +1832,9 @@ pub fn handleBasenamesControllerNameRenewed(self: *Indexer, protocol: models.Pro
         models.EventType.name_renewed.toString(),
     );
     try self.putCachedV1Label(label_hash_hex, name);
+    // A renewal can be the first event to reveal a `[labelhash].eth` name's label. Bulk
+    // sync leaves it to healEth2LDPlaceholders rather than flush the write buffer.
+    if (!self.write_buffer.active) _ = try self.healEth2LDPlaceholder(namehash, name);
 
     // Suppress the event emit (base registrar is canonical). See the ENS
     // controller renewal handlers above for the full rationale.

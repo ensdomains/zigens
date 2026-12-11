@@ -770,6 +770,65 @@ pub fn updateNameLabel(database: *Database, protocol: models.Protocol, namehash:
     database.noteNameText(protocol, namehash, name);
 }
 
+/// After `parent`'s name changed to `parent_name`, rewrite every descendant's `name`
+/// (`label.parent_name`, all the way down) and `parent_name`. Walks `parent_namehash`,
+/// which is indexed, rather than matching on the old name suffix. `isNormalized` is
+/// the ENSIP-15 check, passed in by the indexer layer like `updateNameLabel`'s flag.
+/// Returns the number of rows rewritten.
+pub fn renameDescendants(
+    database: *Database,
+    allocator: std.mem.Allocator,
+    protocol: models.Protocol,
+    parent: Hash,
+    parent_name: []const u8,
+    isNormalized: *const fn (std.mem.Allocator, ?[]const u8) bool,
+) !usize {
+    try database.namesBarrier();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const Node = struct { namehash: Hash, name: []const u8 };
+    var frontier: std.ArrayList(Node) = .empty;
+    try frontier.append(a, .{ .namehash = parent, .name = parent_name });
+    var renamed: usize = 0;
+
+    while (frontier.pop()) |node| {
+        var children: std.ArrayList(Node) = .empty;
+        {
+            var q = try Query.initCached(database, "SELECT namehash, label FROM names WHERE parent_namehash = ? AND protocol = ?");
+            defer q.deinit();
+            try q.bindHash(node.namehash);
+            try q.bindTextStatic(protocol.toString());
+            while (try q.step()) {
+                const child = (try q.getHash(0)) orelse continue;
+                const label = q.getTextSlice(1) orelse continue;
+                if (child.eql(node.namehash)) continue;
+                try children.append(a, .{ .namehash = child, .name = try std.fmt.allocPrint(a, "{s}.{s}", .{ label, node.name }) });
+            }
+        }
+
+        for (children.items) |child| {
+            try reorg_undo.captureWhere(database, "names", "U", "namehash = ? AND protocol = ?", .{ child.namehash, protocol });
+            var q = try Query.initCached(database,
+                \\UPDATE names SET name = ?, parent_name = ?, is_normalized = ?
+                \\WHERE namehash = ? AND protocol = ?
+            );
+            defer q.deinit();
+            try q.bindText(child.name);
+            try q.bindText(node.name);
+            try q.bindInt(if (isNormalized(a, child.name)) 1 else 0);
+            try q.bindHash(child.namehash);
+            try q.bindTextStatic(protocol.toString());
+            try q.exec();
+            database.noteNameText(protocol, child.namehash, child.name);
+            renamed += 1;
+            try frontier.append(a, child);
+        }
+    }
+    return renamed;
+}
+
 /// Update creation date if the new block is earlier (for backfill scenarios)
 pub fn updateNameCreationDateIfEarlier(db: *Database, namehash: Hash, block_number: u64, created_at: i64) !void {
     try db.namesBarrier();

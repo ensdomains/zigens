@@ -102,6 +102,7 @@ pub fn replayV1(self: *Indexer) !void {
     self.materializePccUncaptured();
     backfill.backfillPreMigrationNames(self) catch |err| std.log.warn("backfillPreMigrationNames failed: {}", .{err});
     backfill.backfillMissingEth2LDNames(self) catch |err| std.log.warn("backfillMissingEth2LDNames failed: {}", .{err});
+    backfill.healEth2LDPlaceholders(self) catch |err| std.log.warn("healEth2LDPlaceholders failed: {}", .{err});
     backfill.relinkMigratedV2Names(self) catch |err| std.log.warn("relinkMigratedV2Names failed: {}", .{err});
     self.pending_resolver_backfills.clearRetainingCapacity();
     std.log.info("V1 replay complete: {d} logs in {d}s", .{ processed, @divFloor(zsys.milliTimestamp() - started, 1000) });
