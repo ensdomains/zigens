@@ -8,7 +8,8 @@
 # host or dokploy-network carries a -v1-mainnet-green suffix. API port 5660 and
 # status port 3006 follow the blue V1 slot (5659/3005). A V1 upgrade syncs the
 # idle slot, then switches v1-graphql.ens.dev between the two API containers.
-# Nothing is published on the host: Traefik reaches the API over dokploy-network.
+# Nothing is published on the host: Traefik reaches the API, and the indexer's
+# status page, over dokploy-network.
 #
 # Deployed from the mainnet-v1 branch with auto-deploy OFF. Set in the Dokploy
 # environment, never committed: RPC_URL (the V1 key) and V1_PG_PASSWORD.
@@ -129,6 +130,7 @@ services:
       start_period: 60s
     networks:
       - ens-network-v1-mainnet-green
+      - dokploy-network
     logging:
       driver: "json-file"
       options:

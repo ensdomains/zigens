@@ -7,7 +7,8 @@
 # Every name shared across the host or dokploy-network carries a -v1-mainnet
 # suffix; the green copy (docker-compose.mainnet-v1-green.yml) adds -green.
 # API port 5659 and status port 3005 follow the V2 slots (5657/3003, 5658/3004).
-# Nothing is published on the host: Traefik reaches the API over dokploy-network.
+# Nothing is published on the host: Traefik reaches the API, and the indexer's
+# status page, over dokploy-network.
 #
 # Deployed from the mainnet-v1 branch with auto-deploy OFF. Set in the Dokploy
 # environment, never committed: RPC_URL (the V1 key) and V1_PG_PASSWORD.
@@ -128,6 +129,7 @@ services:
       start_period: 60s
     networks:
       - ens-network-v1-mainnet
+      - dokploy-network
     logging:
       driver: "json-file"
       options:
