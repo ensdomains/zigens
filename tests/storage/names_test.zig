@@ -1191,6 +1191,27 @@ test "updateV1RenewalExpiry: wrapped rows keep the grace-inclusive expiry" {
         try testing.expectEqual(@as(u64, 2000 + grace), name.expiry);
     }
 
+    // Past 2038: the first mainnet V1 renewal above 2^31 (block 9457418) failed on
+    // Postgres with "out of range for type integer" because the untyped parameters
+    // took the 32-bit type of the literals they were compared and added to.
+    const past_2038: u64 = 2174244947;
+    try names_storage.updateV1RenewalExpiry(database, plain.namehash, past_2038);
+    try names_storage.updateV1RenewalExpiry(database, wrapped.namehash, past_2038);
+    {
+        const name_opt = try database.getNameByNamehash(plain.namehash);
+        try testing.expect(name_opt != null);
+        var name = name_opt.?;
+        defer name.deinit(allocator);
+        try testing.expectEqual(past_2038, name.expiry);
+    }
+    {
+        const name_opt = try database.getNameByNamehash(wrapped.namehash);
+        try testing.expect(name_opt != null);
+        var name = name_opt.?;
+        defer name.deinit(allocator);
+        try testing.expectEqual(past_2038 + grace, name.expiry);
+    }
+
     // Never-expires sentinel: expires > maxInt(i64) clamps to 0 and must NOT
     // gain grace on wrapped rows (0 + 90d would read as "expired in 1970").
     try names_storage.updateV1RenewalExpiry(database, wrapped.namehash, std.math.maxInt(u64));
