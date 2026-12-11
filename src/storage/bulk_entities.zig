@@ -103,11 +103,13 @@ pub const NameAddressUpdate = struct {
 
 pub const NameColumn = enum {
     owner,
+    registrant,
     resolver,
 
     fn name(self: NameColumn) []const u8 {
         return switch (self) {
             .owner => "owner",
+            .registrant => "registrant",
             .resolver => "resolver",
         };
     }

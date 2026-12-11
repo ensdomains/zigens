@@ -24,6 +24,7 @@ pub const updateNameIsLegacy = names_write.updateNameIsLegacy;
 pub const updateNameExpiry = names_write.updateNameExpiry;
 pub const updateV1RenewalExpiry = names_write.updateV1RenewalExpiry;
 pub const updateNameOwner = names_write.updateNameOwner;
+pub const updateNameRegistrant = names_write.updateNameRegistrant;
 pub const markNameMigrated = names_write.markNameMigrated;
 pub const updateNameResolver = names_write.updateNameResolver;
 pub const updateResolvedAddressToNull = names_write.updateResolvedAddressToNull;
