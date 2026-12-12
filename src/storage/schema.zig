@@ -249,27 +249,15 @@ pub fn migrate(self: *Database) !void {
         }
     }
 
-    // Indexes added after the original schema: `loadSchemaFiles` is skipped on
-    // existing DBs and `createSyncIndexes` only runs after a bulk sync dropped
-    // them, so a caught-up DB gets them here. IF NOT EXISTS is a no-op on both
-    // backends; the expression index needs the per-dialect JSON spelling.
-    if (self.hasTable("eac_roles")) {
-        try self.exec("CREATE INDEX IF NOT EXISTS idx_eac_roles_contract_resource ON eac_roles(protocol, contract_address, resource)");
-    }
-    if (self.hasTable("names")) {
-        try self.exec("CREATE INDEX IF NOT EXISTS idx_names_resolver_namehash ON names(resolver, namehash)");
-        try self.exec(textIndexes(self)[5]);
-    }
+    // Indexes added after the original schema are NOT created here: a boot during
+    // a bulk sync would rebuild what the sync dropped (ten-plus minutes of index
+    // builds per restart on a mainnet-sized database, then dropped again). They
+    // come back through createSyncIndexes at the end of a bulk sync, or through
+    // ensureCaughtUpIndexes on a start that keeps its indexes.
+    //
     // The text indexes changed form on Postgres (TEXT_INDEXES_PG); a database from
     // before that still has btrees that fail on the first oversized key.
     if (self.isPostgres()) try convertPgTextIndexes(self);
-    if (self.hasTable("events")) {
-        if (self.isPostgres()) {
-            try self.exec("CREATE INDEX IF NOT EXISTS idx_events_resource_extracted ON events ((data::jsonb ->> 'resource'))");
-        } else {
-            try self.exec("CREATE INDEX IF NOT EXISTS idx_events_resource_extracted ON events (json_extract(data, '$.resource'))");
-        }
-    }
 
     // Tables introduced after the original schema no longer need a copy here:
     // `loadSchemaFiles` replays the schema files whenever a table is missing.
@@ -700,6 +688,34 @@ pub fn ensureSyncPathIndexes(self: *Database) void {
         std.log.err("ensure idx_registrations_protocol_namehash failed: {}", .{err});
 }
 
+/// Indexes added after the original schema, for a start that keeps its indexes
+/// (small gap, or a live sibling protocol): `loadSchemaFiles` is skipped on an
+/// existing database and `createSyncIndexes` only runs after a bulk sync, so this
+/// is where a caught-up database gets them. Never called on the bulk-sync path,
+/// where every one of these is on the drop list. All idempotent.
+pub fn ensureCaughtUpIndexes(self: *Database) void {
+    if (self.hasTable("eac_roles")) {
+        self.exec("CREATE INDEX IF NOT EXISTS idx_eac_roles_contract_resource ON eac_roles(protocol, contract_address, resource)") catch |err|
+            std.log.err("ensure idx_eac_roles_contract_resource failed: {}", .{err});
+    }
+    if (self.hasTable("names")) {
+        self.exec("CREATE INDEX IF NOT EXISTS idx_names_resolver_namehash ON names(resolver, namehash)") catch |err|
+            std.log.err("ensure idx_names_resolver_namehash failed: {}", .{err});
+        for (textIndexes(self)) |sql| {
+            self.exec(sql) catch |err|
+                std.log.err("ensure text index failed: {} [sql: {s}]", .{ err, sql });
+        }
+    }
+    if (self.hasTable("events")) {
+        const sql = if (self.isPostgres())
+            "CREATE INDEX IF NOT EXISTS idx_events_resource_extracted ON events ((data::jsonb ->> 'resource'))"
+        else
+            "CREATE INDEX IF NOT EXISTS idx_events_resource_extracted ON events (json_extract(data, '$.resource'))";
+        self.exec(sql) catch |err|
+            std.log.err("ensure idx_events_resource_extracted failed: {}", .{err});
+    }
+}
+
 /// Conditional, hence kept out of the unconditional list below: the generated
 /// `expiry_effective` column arrived after the original schema, and a database
 /// whose in-place upgrade could not run has no column to index. Shared with
@@ -805,15 +821,17 @@ const PG_HASHED_UNIQUES = [_]PgHashedUnique{
     .{ .table = "resolver_aliases", .create = TEXT_INDEXES_PG[12] },
 };
 
+/// Converts only indexes that exist in their old form. A missing one is left
+/// missing: during a bulk sync that is the drop list at work, and a caught-up
+/// start creates it through ensureCaughtUpIndexes.
 fn convertPgTextIndexes(self: *Database) !void {
     for (PG_TEXT_INDEX_SPECS) |spec| {
-        if (try pgIndexDef(self, spec.name)) |def| {
-            defer self.allocator.free(def);
-            if (std.mem.indexOf(u8, def, spec.marker) != null) continue;
-            var buf: [96]u8 = undefined;
-            try self.exec(std.fmt.bufPrint(&buf, "DROP INDEX IF EXISTS {s}", .{spec.name}) catch unreachable);
-            std.log.info("Dropped the btree form of {s}; recreating it in its Postgres form", .{spec.name});
-        }
+        const def = (try pgIndexDef(self, spec.name)) orelse continue;
+        defer self.allocator.free(def);
+        if (std.mem.indexOf(u8, def, spec.marker) != null) continue;
+        var buf: [96]u8 = undefined;
+        try self.exec(std.fmt.bufPrint(&buf, "DROP INDEX IF EXISTS {s}", .{spec.name}) catch unreachable);
+        std.log.info("Dropped the btree form of {s}; recreating it in its Postgres form", .{spec.name});
         try self.exec(spec.create);
     }
     try self.exec(PG_TEXT_SHA256_FUNCTION);

@@ -180,6 +180,7 @@ pub fn start(self: *Indexer) !void {
         self.bulk_sync = true;
     } else {
         self.database.ensureSyncPathIndexes();
+        self.database.ensureCaughtUpIndexes();
     }
 
     var watchdog: SyncFailureWatchdog = .init(self.config.sync_failure_exit_minutes);
@@ -391,6 +392,7 @@ pub fn startSingleProtocol(self: *Indexer, protocol: models.Protocol) !void {
         if (liveSiblingProtocol(self, protocol)) |sibling| {
             std.log.info("{s} is live in this database - keeping shared indexes for the {s} bulk sync", .{ sibling.toString(), protocol.toString() });
             self.database.ensureSyncPathIndexes();
+            self.database.ensureCaughtUpIndexes();
         } else {
             self.database.dropSyncIndexes(protocol == .v2) catch |err| {
                 std.log.warn("Failed to drop sync indexes (non-fatal): {}", .{err});
@@ -399,6 +401,7 @@ pub fn startSingleProtocol(self: *Indexer, protocol: models.Protocol) !void {
         }
     } else {
         self.database.ensureSyncPathIndexes();
+        self.database.ensureCaughtUpIndexes();
     }
 
     var watchdog: SyncFailureWatchdog = .init(self.config.sync_failure_exit_minutes);
