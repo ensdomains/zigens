@@ -61,6 +61,12 @@ test "validateLabel: accepts real labels and internal placeholders" {
     try validateLabel("d8da6bf26964af9d7eed9e03e53415d37aa96045"); // reverse-address label
 }
 
+test "validateLabel: rejects NUL and control bytes" {
+    try std.testing.expectError(error.ControlCharacterInName, validateLabel("sload\x00"));
+    try std.testing.expectError(error.ControlCharacterInName, validateLabel("a\x1fb"));
+    try std.testing.expectError(error.InvalidUTF8, validateLabel("a\xffb"));
+}
+
 test "validateLabel: rejects empty and separator-bearing labels" {
     try std.testing.expectError(error.EmptyLabel, validateLabel(""));
     try std.testing.expectError(error.LabelContainsSeparator, validateLabel("foo.bar"));
