@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const Hash = @import("../types/hash.zig").Hash;
+const ens_name = @import("ens_name.zig");
 const Keccak256 = std.crypto.hash.sha3.Keccak256;
 
 /// Runtime keccak256 hash function
@@ -110,6 +111,24 @@ pub fn tokenIdToLabel(
     }
 
     return null; // Not found
+}
+
+/// Whether a label preimage learned from the chain (a controller event, calldata,
+/// a rainbow table) may be recorded as a name's label. The contracts accept any
+/// bytes, so a label can hold NUL or control bytes, be empty, or contain `.`;
+/// such a label is left unrecorded and the name keeps its `[labelhash]`
+/// placeholder, as the subgraph's checkValidLabel does. Hashes are still
+/// computed from the raw bytes, since that is what the contract hashed.
+pub fn labelIsUsable(label: []const u8, label_hash_hex: []const u8) bool {
+    ens_name.validateLabel(label) catch |err| {
+        std.log.warn("V1 label for labelhash {s} is not usable ({s}, {d} bytes); keeping the [labelhash] placeholder", .{
+            label_hash_hex,
+            @errorName(err),
+            label.len,
+        });
+        return false;
+    };
+    return true;
 }
 
 /// Stores a tokenID → label mapping in the v1_labels table

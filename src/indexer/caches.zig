@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const zsys = @import("../utils/system.zig");
+const ens_name = @import("../utils/ens_name.zig");
 const models = @import("../types/models.zig");
 const rpc = @import("../rpc/client.zig");
 const Hash = @import("../types/hash.zig").Hash;
@@ -201,9 +202,16 @@ pub fn resolveLabel(self: *Indexer, labelhash: Hash) ?[]const u8 {
     }
     var r = self.rainbow orelse return null;
     const t0 = zsys.nanoTimestamp();
-    const looked_up = r.lookup(labelhash.bytes) catch null;
+    var looked_up = r.lookup(labelhash.bytes) catch null;
     self.rainbow_probe_ns += @intCast(zsys.nanoTimestamp() - t0);
     self.rainbow_probe_count += 1;
+    // A rainbow entry is a preimage, not necessarily a storable label (NUL,
+    // control bytes, a dot): such a hit is memoized as a miss.
+    if (looked_up) |l| ens_name.validateLabel(l) catch |err| {
+        std.log.debug("rainbow label for labelhash {any} is not usable ({s}); keeping the placeholder", .{ labelhash, @errorName(err) });
+        self.allocator.free(l);
+        looked_up = null;
+    };
     // Bound the memo: distinct labelhashes over a full backfill are finite but
     // large; reset rather than grow without limit.
     if (self.rainbow_cache.count() >= 4_000_000) {

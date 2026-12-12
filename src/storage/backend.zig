@@ -283,28 +283,29 @@ pub const Statement = struct {
 
     // ── Parameter binding ──────────────────────────────────────────────────
 
-    /// Every text bind reaches the database as valid UTF-8, whatever its source.
-    /// On-chain strings are arbitrary bytes and the contracts hash them as such,
-    /// so the indexer keeps raw bytes everywhere in memory (hash preimages,
-    /// label validation, lookups) and rewrites only here, at the storage edge:
-    /// Postgres rejects invalid UTF-8 with 22021 and, inside a batch
-    /// transaction, that one rejection aborts every later statement (25P02)
-    /// until rollback — the indexer then retries the same bytes forever.
-    /// Invalid bytes become U+FFFD so the row is stored, identically on both
-    /// backends, instead of rejected or poisoning the transaction.
+    /// Every text bind reaches the database as storable text (valid UTF-8, no
+    /// NUL), whatever its source. On-chain strings are arbitrary bytes and the
+    /// contracts hash them as such, so the indexer keeps raw bytes everywhere in
+    /// memory (hash preimages, label validation, lookups) and rewrites only
+    /// here, at the storage edge: Postgres rejects invalid UTF-8 and NUL alike
+    /// with 22021 and, inside a batch transaction, that one rejection aborts
+    /// every later statement (25P02) until rollback — the indexer then retries
+    /// the same bytes forever. Offending bytes become U+FFFD so the row is
+    /// stored, identically on both backends, instead of rejected or poisoning
+    /// the transaction.
     pub fn bindText(self: *Statement, value: []const u8) !void {
-        const text = try unicode.sanitizeUtf8(self.allocator, value);
+        const text = try unicode.sanitizeText(self.allocator, value);
         defer if (text.ptr != value.ptr) self.allocator.free(text);
         if (text.ptr != value.ptr) {
-            std.log.warn("storage: sanitized invalid UTF-8 in a text bind ({d} bytes)", .{value.len});
+            std.log.warn("storage: sanitized unstorable bytes in a text bind ({d} bytes)", .{value.len});
         }
         try self.bindCopied(text);
     }
 
-    /// Bind text with caller-guaranteed static lifetime (no copy). Invalid
-    /// UTF-8 falls back to a sanitized copy.
+    /// Bind text with caller-guaranteed static lifetime (no copy). Unstorable
+    /// text falls back to a sanitized copy.
     pub fn bindTextStatic(self: *Statement, value: []const u8) !void {
-        if (!std.unicode.utf8ValidateSlice(value)) return self.bindText(value);
+        if (!unicode.isStorableText(value)) return self.bindText(value);
         if (!self.vtable.bindTextBorrowed(self.ctx, self.param_idx, value.ptr, value.len)) {
             std.log.err("Failed to bind static text parameter: {s}", .{self.vtable.lastError(self.ctx)});
             return error.BindFailed;

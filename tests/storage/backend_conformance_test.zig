@@ -160,6 +160,47 @@ test "text binds are stored as valid UTF-8 on every backend: invalid bytes becom
     try testing.expect(!(try q.step()));
 }
 
+test "text binds containing NUL are stored as U+FFFD on every backend" {
+    const allocator = testing.allocator;
+    const database = try helpers.createTestDatabase(allocator);
+    defer helpers.destroyTestDatabase(allocator, database);
+    try createScratch(database);
+
+    // Valid UTF-8, yet Postgres text rejects it with 22021: the mainnet label
+    // "sload\0" stalled the V1 sync on exactly this bind. Inside a transaction,
+    // so a rejection would also abort the statements after it.
+    const label = "sload\x00";
+    var tx = try backend_mod.Tx.begin(database, .immediate);
+    defer tx.deinit();
+    {
+        var q = try database.prepare("INSERT INTO conformance_t (k, t, n) VALUES (?, ?, ?)");
+        defer q.deinit();
+        try q.bindText("copied");
+        try q.bindText(label);
+        try q.bindInt64(1);
+        try q.exec();
+    }
+    {
+        var q = try database.prepare("INSERT INTO conformance_t (k, t, n) VALUES (?, ?, ?)");
+        defer q.deinit();
+        try q.bindTextStatic("static");
+        try q.bindTextStatic(label);
+        try q.bindInt64(2);
+        try q.exec();
+    }
+    try tx.commit();
+
+    var q = try database.prepare("SELECT k, t FROM conformance_t WHERE k IN (?, ?) ORDER BY k");
+    defer q.deinit();
+    try q.bindTextStatic("copied");
+    try q.bindTextStatic("static");
+    try testing.expect(try q.step());
+    try testing.expectEqualStrings("sload\xEF\xBF\xBD", q.getTextSlice(1).?);
+    try testing.expect(try q.step());
+    try testing.expectEqualStrings("sload\xEF\xBF\xBD", q.getTextSlice(1).?);
+    try testing.expect(!(try q.step()));
+}
+
 test "null binds read back as NULL through every accessor" {
     const allocator = testing.allocator;
     const database = try helpers.createTestDatabase(allocator);
