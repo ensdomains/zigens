@@ -2086,6 +2086,7 @@ test "a boot during a bulk sync does not rebuild the indexes the sync dropped" {
         "idx_names_name",
         "idx_names_label",
         "idx_names_parent_name",
+        "idx_names_is_normalized",
     };
     try database.dropSyncIndexes(true);
     for (dropped) |n| try testing.expect(!try indexExists(database, n));

@@ -152,7 +152,6 @@ pub fn migrate(self: *Database) !void {
     // an already-present column since exec() can't swallow it there).
     if (!self.isPostgres() and self.hasTable("names")) {
         try self.exec("ALTER TABLE names ADD COLUMN is_normalized INTEGER NOT NULL DEFAULT 1");
-        try self.exec("CREATE INDEX IF NOT EXISTS idx_names_is_normalized ON names(is_normalized)");
     }
 
     // Add the shared-registry alias marker to pre-existing `names` tables. Not
@@ -703,6 +702,8 @@ pub fn ensureCaughtUpIndexes(self: *Database) void {
     if (self.hasTable("names")) {
         self.exec("CREATE INDEX IF NOT EXISTS idx_names_resolver_namehash ON names(resolver, namehash)") catch |err|
             std.log.err("ensure idx_names_resolver_namehash failed: {}", .{err});
+        self.exec("CREATE INDEX IF NOT EXISTS idx_names_is_normalized ON names(is_normalized)") catch |err|
+            std.log.err("ensure idx_names_is_normalized failed: {}", .{err});
         for (textIndexes(self)) |sql| {
             self.exec(sql) catch |err|
                 std.log.err("ensure text index failed: {} [sql: {s}]", .{ err, sql });
