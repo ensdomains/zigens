@@ -470,11 +470,13 @@ const SYNC_DROP_INDEXES = [_][]const u8{
     // that is a full scan of the multi-million-row names table inside the
     // resolver pass (same sync-path-query class as idx_names_parent_namehash).
     "idx_names_registrant",
-    // idx_names_created_at is deliberately NOT dropped: created_at is
-    // monotonically increasing during sync, so maintenance is right-edge
-    // btree appends (same economics as the kept created_block index) — and
-    // keeping it makes the API's default domains ordering streamable even
-    // mid-backfill instead of a full scan+sort.
+    // API-time only; neither sync path reads them. On the V1 mainnet sync at
+    // 3.9M rows every non-HOT update re-inserted into each of them (created_at
+    // had grown to 6x its append-only size), and dropping them took the names
+    // flush from 15-36 s to 1-2 s per chunk.
+    "idx_names_created_at",
+    "idx_names_token_id",
+    "idx_names_parent_name",
     "idx_names_v1_label_hash",
     "idx_names_is_wrapped",
     "idx_names_is_v1_name",
@@ -617,9 +619,15 @@ const SYNC_CREATE_INDEXES = [_][]const u8{
 // per-event placeholder patch (updatePlaceholderEventsByName: `UPDATE events ...
 // WHERE name = ?`) runs throughout sync; without this index it degrades to a
 // full seq scan over the growing events table, i.e. O(n^2) across a bulk sync.
+/// Serves the V2 sync-path lookup `canonical_id = ? AND registry = ?` through its
+/// leftmost prefix, so it stays while V2 is part of the sync. A V1-only sync never
+/// reads it (zero scans over 30 h on mainnet) and paid 712 MB of maintenance.
+const SYNC_DROP_V1_ONLY_INDEXES = [_][]const u8{"idx_names_canonical_id_registry"};
+
 // Every statement is attempted even if one fails, so a single bad DDL cannot
 // strand the rest of the list; the first error is still surfaced at the end.
-pub fn dropSyncIndexes(self: *Database) !void {
+// `syncing_v2` keeps the V2-only sync-path indexes when V2 is in this sync.
+pub fn dropSyncIndexes(self: *Database, syncing_v2: bool) !void {
     std.log.info("Dropping non-essential indexes for bulk sync...", .{});
 
     // Bulk sync writes several MB per commit, so SQLite's auto-checkpoint
@@ -648,19 +656,24 @@ pub fn dropSyncIndexes(self: *Database) !void {
         std.log.info("SQLite page cache raised to {d} MB for bulk sync (set SYNC_CACHE_MB to tune)", .{cache_mb});
     }
     var first_err: ?anyerror = null;
-    for (SYNC_DROP_INDEXES) |name| {
-        var buf: [128]u8 = undefined;
-        const sql = std.fmt.bufPrint(&buf, "DROP INDEX IF EXISTS {s}", .{name}) catch unreachable;
-        self.exec(sql) catch |err| {
-            std.log.err("drop index {s} failed: {}", .{ name, err });
-            if (first_err == null) first_err = err;
-        };
-    }
+    dropIndexList(self, &SYNC_DROP_INDEXES, &first_err);
+    if (!syncing_v2) dropIndexList(self, &SYNC_DROP_V1_ONLY_INDEXES, &first_err);
     if (first_err) |err| return err;
 
     ensureSyncPathIndexes(self);
 
     std.log.info("Dropped non-essential indexes for bulk sync performance", .{});
+}
+
+fn dropIndexList(self: *Database, names: []const []const u8, first_err: *?anyerror) void {
+    for (names) |name| {
+        var buf: [128]u8 = undefined;
+        const sql = std.fmt.bufPrint(&buf, "DROP INDEX IF EXISTS {s}", .{name}) catch unreachable;
+        self.exec(sql) catch |err| {
+            std.log.err("drop index {s} failed: {}", .{ name, err });
+            if (first_err.* == null) first_err.* = err;
+        };
+    }
 }
 
 /// The kept sync-path indexes must EXIST, not merely survive the drop list: a
@@ -685,8 +698,6 @@ pub fn ensureSyncPathIndexes(self: *Database) void {
     // whole table (measured ~10s/stmt on a mainnet-sized DB).
     self.exec("CREATE INDEX IF NOT EXISTS idx_registrations_protocol_namehash ON registrations(protocol, namehash)") catch |err|
         std.log.err("ensure idx_registrations_protocol_namehash failed: {}", .{err});
-    self.exec("CREATE INDEX IF NOT EXISTS idx_names_created_at ON names(created_at, namehash)") catch |err|
-        std.log.err("ensure idx_names_created_at failed: {}", .{err});
 }
 
 /// Conditional, hence kept out of the unconditional list below: the generated
@@ -706,6 +717,10 @@ const SYNC_CREATE_ALIAS_EDGE_INDEX = "CREATE INDEX IF NOT EXISTS idx_names_alias
 /// Every statement is attempted even if one fails, so a single bad DDL cannot
 /// strand the rest of the list; the first error is still surfaced at the end.
 const SYNC_CREATE_NAMES_INDEXES = [_][]const u8{
+    "CREATE INDEX IF NOT EXISTS idx_names_created_at ON names(created_at, namehash)",
+    "CREATE INDEX IF NOT EXISTS idx_names_token_id ON names(token_id)",
+    "CREATE INDEX IF NOT EXISTS idx_names_parent_name ON names(parent_name)",
+    "CREATE INDEX IF NOT EXISTS idx_names_canonical_id_registry ON names(canonical_id, registry)",
     "CREATE INDEX IF NOT EXISTS idx_names_canonical_id ON names(canonical_id)",
     "CREATE INDEX IF NOT EXISTS idx_names_is_reachable ON names(protocol, is_reachable)",
     "CREATE INDEX IF NOT EXISTS idx_names_registry_reachable ON names(protocol, registry, is_reachable)",

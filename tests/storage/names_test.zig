@@ -2038,3 +2038,96 @@ test "loadSchemaFiles leaves dropped indexes alone when no table is missing" {
     try testing.expect(database.hasTable("replay_status"));
     try testing.expect(try indexExists(database, "idx_names_owner"));
 }
+
+test "bulk sync drops the API-only names indexes and the rebuild restores them" {
+    const allocator = testing.allocator;
+    const database = try helpers.createTestDatabase(allocator);
+    defer helpers.destroyTestDatabase(allocator, database);
+
+    const api_only = [_][]const u8{ "idx_names_created_at", "idx_names_token_id", "idx_names_parent_name" };
+    const v2_lookup = "idx_names_canonical_id_registry";
+    for (api_only) |n| try testing.expect(try indexExists(database, n));
+    try testing.expect(try indexExists(database, v2_lookup));
+
+    // V2 in the sync: its canonical lookup index stays, the API-only ones go.
+    try database.dropSyncIndexes(true);
+    for (api_only) |n| try testing.expect(!try indexExists(database, n));
+    try testing.expect(try indexExists(database, v2_lookup));
+    try testing.expect(try indexExists(database, "idx_names_created_block"));
+    try testing.expect(try indexExists(database, "idx_names_parent_namehash"));
+
+    // V1 alone never reads the canonical lookup either.
+    try database.dropSyncIndexes(false);
+    try testing.expect(!try indexExists(database, v2_lookup));
+
+    try database.createSyncIndexes();
+    for (api_only) |n| try testing.expect(try indexExists(database, n));
+    try testing.expect(try indexExists(database, v2_lookup));
+}
+
+fn insertRenewalRow(allocator: std.mem.Allocator, database: *Database, name: []const u8, label: []const u8, wrapped: bool) !Hash {
+    const nh = try namehash_fn(allocator, name);
+    try database.insertName(models.Name{
+        .protocol = .v1,
+        .name = name,
+        .namehash = nh,
+        .label = label,
+        .label_hash = try labelhash_fn(allocator, label),
+        .parent_name = "eth",
+        .parent_namehash = try namehash_fn(allocator, "eth"),
+        .registry = Address.zero,
+        .owner = helpers.TEST_OWNER_1,
+        .registrant = helpers.TEST_OWNER_1,
+        .resolver = Address.zero,
+        .token_id = 0,
+        .canonical_id = 0,
+        .token_version = 1,
+        .expiry = 100,
+        .registry_locked = false,
+        .migrated = false,
+        .created_block = 1000,
+        .created_at = 1700000000,
+        .registered_at = 1700000000,
+        .updated_block = 1000,
+        .updated_at = 1700000000,
+        .is_wrapped = wrapped,
+        .wrapper_fuses = null,
+        .wrapper_expiry = if (wrapped) 5000 else null,
+        .is_v1_name = true,
+        .v1_label_hash = null,
+    });
+    return nh;
+}
+
+fn expiryOf(database: *Database, nh: Hash) !u64 {
+    var row = (try database.getNameByNamehash(nh)).?;
+    defer row.deinit(database.allocator);
+    return row.expiry;
+}
+
+test "updateV1RenewalExpiryBatch applies the wrapper grace per row and leaves other rows alone" {
+    const allocator = testing.allocator;
+    const database = try helpers.createTestDatabase(allocator);
+    defer helpers.destroyTestDatabase(allocator, database);
+    const bulk = lib.storage.bulk_entities;
+
+    const plain = try insertRenewalRow(allocator, database, "plain.eth", "plain", false);
+    const wrapped = try insertRenewalRow(allocator, database, "wrapped.eth", "wrapped", true);
+    const untouched = try insertRenewalRow(allocator, database, "untouched.eth", "untouched", false);
+
+    try bulk.updateV1RenewalExpiryBatch(database, &.{
+        .{ .namehash = plain, .expires = 2_000 },
+        .{ .namehash = wrapped, .expires = 3_000 },
+    });
+    try testing.expectEqual(@as(u64, 2_000), try expiryOf(database, plain));
+    try testing.expectEqual(@as(u64, 3_000 + 7_776_000), try expiryOf(database, wrapped));
+    try testing.expectEqual(@as(u64, 100), try expiryOf(database, untouched));
+
+    // A zero (cleared) expiry gets no grace, and near-i64-max clamps to 0 like the per-row writer.
+    try bulk.updateV1RenewalExpiryBatch(database, &.{
+        .{ .namehash = wrapped, .expires = 0 },
+        .{ .namehash = plain, .expires = std.math.maxInt(u64) },
+    });
+    try testing.expectEqual(@as(u64, 0), try expiryOf(database, wrapped));
+    try testing.expectEqual(@as(u64, 0), try expiryOf(database, plain));
+}
