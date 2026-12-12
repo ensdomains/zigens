@@ -2039,6 +2039,39 @@ test "loadSchemaFiles leaves dropped indexes alone when no table is missing" {
     try testing.expect(try indexExists(database, "idx_names_owner"));
 }
 
+test "a boot during a bulk sync does not rebuild the indexes the sync dropped" {
+    const allocator = testing.allocator;
+    const database = try helpers.createTestDatabase(allocator);
+    defer helpers.destroyTestDatabase(allocator, database);
+
+    // Each of these used to come back on every boot: migrate() created the first
+    // three by hand and the Postgres text-index conversion recreated the rest, so a
+    // restart mid-sync rebuilt them (ten-plus minutes on a mainnet-sized events
+    // table) only for dropSyncIndexes to drop them again.
+    const dropped = [_][]const u8{
+        "idx_events_resource_extracted",
+        "idx_names_resolver_namehash",
+        "idx_names_parent_name_name",
+        "idx_names_name",
+        "idx_names_label",
+        "idx_names_parent_name",
+    };
+    try database.dropSyncIndexes(true);
+    for (dropped) |n| try testing.expect(!try indexExists(database, n));
+
+    // What Database.init runs on an existing database.
+    try database.migrate();
+    try database.loadSchemaFiles();
+    for (dropped) |n| try testing.expect(!try indexExists(database, n));
+
+    // A start that keeps its indexes gets everything a migration added.
+    database.ensureCaughtUpIndexes();
+    for (dropped) |n| try testing.expect(try indexExists(database, n));
+    // And idempotent on the next boot.
+    database.ensureCaughtUpIndexes();
+    for (dropped) |n| try testing.expect(try indexExists(database, n));
+}
+
 test "bulk sync drops the API-only names indexes and the rebuild restores them" {
     const allocator = testing.allocator;
     const database = try helpers.createTestDatabase(allocator);
