@@ -694,6 +694,8 @@ pub fn ensureSyncPathIndexes(self: *Database) void {
 /// is where a caught-up database gets them. Never called on the bulk-sync path,
 /// where every one of these is on the drop list. All idempotent.
 pub fn ensureCaughtUpIndexes(self: *Database) void {
+    const prev_timeout = liftStatementTimeout(self);
+    defer restoreStatementTimeout(self, prev_timeout);
     if (self.hasTable("eac_roles")) {
         self.exec("CREATE INDEX IF NOT EXISTS idx_eac_roles_contract_resource ON eac_roles(protocol, contract_address, resource)") catch |err|
             std.log.err("ensure idx_eac_roles_contract_resource failed: {}", .{err});
@@ -883,9 +885,41 @@ const SYNC_CREATE_EXPRESSION_INDEXES_PG = [_][]const u8{
     "CREATE INDEX IF NOT EXISTS idx_events_resource_extracted ON events ((data::jsonb ->> 'resource'))",
 };
 
+/// `DATABASE_STATEMENT_TIMEOUT` applies to every statement on the session, index
+/// builds included, and a hash index over `names` at mainnet size takes longer
+/// than the one-hour production setting. A cancelled build (57014) leaves the
+/// index missing, or on the boot path fails the start and loops. So the index
+/// builders run with the timeout lifted and put the previous value back after.
+/// Returns the value to restore; null when nothing was changed (SQLite, or the
+/// probe failed, in which case the builds simply run under the timeout).
+fn liftStatementTimeout(self: *Database) ?[]u8 {
+    if (!self.isPostgres()) return null;
+    var q = Query.init(self, "SHOW statement_timeout") catch return null;
+    defer q.deinit();
+    if (!(q.step() catch return null)) return null;
+    const prev = (q.getText(0) catch return null) orelse return null;
+    self.exec("SET statement_timeout = 0") catch |err| {
+        std.log.warn("could not lift statement_timeout for the index builds: {}", .{err});
+        self.allocator.free(prev);
+        return null;
+    };
+    return prev;
+}
+
+fn restoreStatementTimeout(self: *Database, prev: ?[]u8) void {
+    const value = prev orelse return;
+    defer self.allocator.free(value);
+    var buf: [96]u8 = undefined;
+    const sql = std.fmt.bufPrint(&buf, "SET statement_timeout = '{s}'", .{value}) catch return;
+    self.exec(sql) catch |err|
+        std.log.warn("could not restore statement_timeout = '{s}': {}", .{ value, err });
+}
+
 pub fn createSyncIndexes(self: *Database) !void {
     const timer = zsys.milliTimestamp();
     std.log.info("Recreating indexes after bulk sync...", .{});
+    const prev_timeout = liftStatementTimeout(self);
+    defer restoreStatementTimeout(self, prev_timeout);
     if (!self.isPostgres()) {
         self.exec("PRAGMA wal_autocheckpoint=1000") catch |err|
             std.log.warn("restoring wal_autocheckpoint failed: {}", .{err});
