@@ -152,6 +152,10 @@ pub const LabelBackfill = struct {
 
                 if (try rainbow.lookup(labelhash_binary.bytes)) |label_text| {
                     defer self.allocator.free(label_text);
+                    if (!v1_names.labelIsUsable(label_text, label.labelhash)) {
+                        try unknown_labels_storage.incrementBackfillAttempt(self.database, label.id);
+                        continue;
+                    }
 
                     std.log.debug("Resolved via rainbow: {s} (labelhash={s})", .{ label_text, label.labelhash });
 
@@ -245,6 +249,10 @@ pub const LabelBackfill = struct {
 
             if (maybe_label_text) |label_text| {
                 defer self.allocator.free(label_text);
+                if (!v1_names.labelIsUsable(label_text, label.labelhash)) {
+                    try unknown_labels_storage.incrementBackfillAttempt(self.database, label.id);
+                    continue;
+                }
 
                 std.log.info("Resolved label: {s} (from tx {s})", .{ label_text, label.transaction_hash });
 

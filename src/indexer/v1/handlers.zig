@@ -237,15 +237,8 @@ pub fn handleV1NewOwner(self: *Indexer, protocol: models.Protocol, log: rpc.Log)
         }
     }
 
-    // Build the label string (resolved or [labelhash] notation)
-    // labelhash_hex is "0x..." — strip the "0x" prefix for bracket notation
-    var label_buf: [66]u8 = undefined; // "[" + 64 hex + "]"
-    const label_str = if (resolved_label) |l| l else blk: {
-        label_buf[0] = '[';
-        @memcpy(label_buf[1..65], labelhash_hex[2..66]);
-        label_buf[65] = ']';
-        break :blk label_buf[0..66];
-    };
+    var label_buf: [66]u8 = undefined;
+    const label_str = resolved_label orelse placeholderLabel(&label_buf, labelhash_hex);
 
     self.newowner_phase_ns[0] += zsys.nanoTimestamp() - ph_t;
     ph_t = zsys.nanoTimestamp();
@@ -1162,14 +1155,9 @@ fn writeBaseRegistrarRegistration(self: *Indexer, protocol: models.Protocol, log
         Keccak256.hash(&namehash_input, &namehash_bytes, .{});
         const namehash = Hash{ .bytes = namehash_bytes };
 
-        // Bracket-notation placeholder: same convention as handleV1NewOwner (line ~146)
-        var label_buf: [66]u8 = undefined; // "[" + 64 hex chars + "]"
+        var label_buf: [66]u8 = undefined;
         var label_hash_hex_buf: [66]u8 = undefined;
-        const label_hash_hex = label_hash.toHexBuf(&label_hash_hex_buf);
-        label_buf[0] = '[';
-        @memcpy(label_buf[1..65], label_hash_hex[2..66]);
-        label_buf[65] = ']';
-        const placeholder_label = label_buf[0..66];
+        const placeholder_label = placeholderLabel(&label_buf, label_hash.toHexBuf(&label_hash_hex_buf));
 
         // full_name ownership transfers to emitEvent.
         const full_name = try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ placeholder_label, self.root_name });
@@ -1373,13 +1361,26 @@ pub fn handleV1ControllerRemoved(self: *Indexer, protocol: models.Protocol, log:
     self.invalidateControllerCache();
 }
 
-/// Shared storage/emit path for all three V1 ETH Controller `NameRegistered`
-/// variants (legacy 5-arg, wrapped 6-arg, unwrapped 7-arg). They differ only
-/// in the non-indexed data tail (baseCost/premium split + optional referrer);
-/// indexed topology — labelhash @ topic[1], owner @ topic[2] — is identical.
-///
-/// `name` ownership transfers to `emitEvent`; caller must hold it on the
-/// indexer allocator (typically duped out of the schema-decoded borrow).
+/// `[labelhash]` placeholder for a name whose label preimage is unknown or
+/// unusable; `label_hash_hex` is the 0x-prefixed hash.
+pub fn placeholderLabel(buf: *[66]u8, label_hash_hex: []const u8) []const u8 {
+    buf[0] = '[';
+    @memcpy(buf[1..65], label_hash_hex[2..66]);
+    buf[65] = ']';
+    return buf[0..66];
+}
+
+/// Records a usable controller-carried label in `v1_labels` and the label
+/// cache; see `v1_names.labelIsUsable` for what is skipped.
+fn learnControllerLabel(self: *Indexer, label_hash_hex: []const u8, label: []const u8, namehash: Hash, log: rpc.Log, source: []const u8) !bool {
+    if (!v1_names.labelIsUsable(label, label_hash_hex)) return false;
+    var tx_buf: [66]u8 = undefined;
+    const tx_hash_hex = log.transaction_hash.toHexBuf(&tx_buf);
+    try v1_names.storeTokenIdLabel(self.allocator, self.database, label_hash_hex, label, namehash, log.block_number, tx_hash_hex, source);
+    try self.putCachedV1Label(label_hash_hex, label);
+    return true;
+}
+
 /// Cache the labels a chunk's controller logs carry before any of the chunk is
 /// dispatched. In every registration tx the registrar's NameRegistered precedes the
 /// controller's, so a chain-ordered dispatch would otherwise insert the name as a
@@ -1402,10 +1403,21 @@ pub fn primeControllerLabels(self: *Indexer, logs: []const rpc.Log) !void {
         const values = abi.decodeValues(log.data, types, self.allocator) catch continue;
         defer abi.freeValues(values, self.allocator);
         var label_hash_buf: [66]u8 = undefined;
-        try self.putCachedV1Label(log.topics[1].toHexBuf(&label_hash_buf), values[0].string);
+        const label_hash_hex = log.topics[1].toHexBuf(&label_hash_buf);
+        if (!v1_names.labelIsUsable(values[0].string, label_hash_hex)) continue;
+        try self.putCachedV1Label(label_hash_hex, values[0].string);
     }
 }
 
+/// Shared storage/emit path for all three V1 ETH Controller `NameRegistered`
+/// variants (legacy 5-arg, wrapped 6-arg, unwrapped 7-arg). They differ only
+/// in the non-indexed data tail (baseCost/premium split + optional referrer);
+/// indexed topology — labelhash @ topic[1], owner @ topic[2] — is identical.
+///
+/// `name` ownership transfers here; caller must hold it on the indexer
+/// allocator (typically duped out of the schema-decoded borrow). When the label
+/// is not usable, the row, event and economics carry the `[labelhash]`
+/// placeholder instead.
 fn writeControllerRegistration(
     self: *Indexer,
     protocol: models.Protocol,
@@ -1431,24 +1443,10 @@ fn writeControllerRegistration(
         expires,
     });
 
-    // Store the tokenID->label mapping in the v1_labels table
     const namehash = v1_names.computeChildNamehash(self.root_node, name);
-    var tx_buf: [66]u8 = undefined;
-    const tx_hash_hex = log.transaction_hash.toHexBuf(&tx_buf);
-
-    try v1_names.storeTokenIdLabel(
-        self.allocator,
-        self.database,
-        label_hash_hex,
-        name,
-        namehash,
-        log.block_number,
-        tx_hash_hex,
-        models.EventType.name_registered.toString(),
-    );
-
-    // Populate the in-memory label cache
-    try self.putCachedV1Label(label_hash_hex, name);
+    const label_known = try learnControllerLabel(self, label_hash_hex, name, namehash, log, models.EventType.name_registered.toString());
+    var placeholder_buf: [66]u8 = undefined;
+    const label: []const u8 = if (label_known) name else placeholderLabel(&placeholder_buf, label_hash_hex);
 
     // Backfill the human-readable label/name on the names row written earlier
     // by BaseRegistrar.NameRegistered with bracket placeholder. (C6 fix: the
@@ -1459,7 +1457,7 @@ fn writeControllerRegistration(
     // pre-warmed v1_labels cache), the UPDATE writes the same values — no-op.
     // `name` here is the bare label (e.g. "vitalik"); the full name is
     // "vitalik.eth".
-    {
+    if (label_known) {
         const full_name = std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ name, self.root_name }) catch null;
         if (full_name) |fn_str| {
             defer self.allocator.free(fn_str);
@@ -1475,7 +1473,7 @@ fn writeControllerRegistration(
     // the canonical registrations row with just (tokenId, owner, expires);
     // this Controller event arrives later in the same tx (or shortly after)
     // carrying baseCost / premium / human label / optional referrer.
-    self.database.updateRegistrationEconomics(.v1, namehash, name, base_cost, premium, referrer_opt) catch |err| {
+    self.database.updateRegistrationEconomics(.v1, namehash, label, base_cost, premium, referrer_opt) catch |err| {
         std.log.debug("updateRegistrationEconomics failed: {} (row may not yet exist)", .{err});
     };
 
@@ -1483,7 +1481,7 @@ fn writeControllerRegistration(
     // existing clients that read `.cost` from legacy-variant events still work
     // across all three signatures.
     const total = base_cost + premium;
-    const escaped_name = try json_utils.escapeString(self.allocator, name);
+    const escaped_name = try json_utils.escapeString(self.allocator, label);
     defer self.allocator.free(escaped_name);
     const event_data = if (referrer_opt) |referrer_hash| blk: {
         var referrer_buf: [66]u8 = undefined;
@@ -1499,7 +1497,12 @@ fn writeControllerRegistration(
         .{ escaped_name, label_hash_hex, owner_hex, base_cost, premium, total, expires },
     );
 
-    try utils.emitEvent(self, protocol, log, .name_registered, name, namehash, event_data);
+    const event_name = if (label_known) name else self.allocator.dupe(u8, label) catch |err| {
+        self.allocator.free(event_data);
+        return err;
+    };
+    try utils.emitEvent(self, protocol, log, .name_registered, event_name, namehash, event_data);
+    if (!label_known) self.allocator.free(name);
 }
 
 /// Handle V1 ETH Registrar Controller NameRegistered event (5-arg legacy)
@@ -1637,27 +1640,11 @@ pub fn handleV1ETHControllerNameRenewed(self: *Indexer, protocol: models.Protoco
         expires,
     });
 
-    // Store/update the tokenID->label mapping
     const namehash = v1_names.computeChildNamehash(self.root_node, name);
-    var tx_buf: [66]u8 = undefined;
-    const tx_hash_hex = log.transaction_hash.toHexBuf(&tx_buf);
-
-    try v1_names.storeTokenIdLabel(
-        self.allocator,
-        self.database,
-        label_hash_hex,
-        name,
-        namehash,
-        log.block_number,
-        tx_hash_hex,
-        models.EventType.name_renewed.toString(),
-    );
-
-    // Populate the in-memory label cache
-    try self.putCachedV1Label(label_hash_hex, name);
+    const label_known = try learnControllerLabel(self, label_hash_hex, name, namehash, log, models.EventType.name_renewed.toString());
     // A renewal can be the first event to reveal a `[labelhash].eth` name's label. Bulk
     // sync leaves it to healEth2LDPlaceholders rather than flush the write buffer.
-    if (!self.write_buffer.active) _ = try self.healEth2LDPlaceholder(namehash, name);
+    if (label_known and !self.write_buffer.active) _ = try self.healEth2LDPlaceholder(namehash, name);
 
     // A wrapped controller renews through NameWrapper.renew, which moves the wrapper expiry
     // to `expires` + 90d without emitting anything; this log is the only trace of it.
@@ -1730,27 +1717,11 @@ pub fn handleV1ETHControllerNameRenewedWithReferrer(self: *Indexer, protocol: mo
         expires,
     });
 
-    // Store/update the tokenID->label mapping (load-bearing for label resolution).
     const namehash = v1_names.computeChildNamehash(self.root_node, name);
-    var tx_buf: [66]u8 = undefined;
-    const tx_hash_hex = log.transaction_hash.toHexBuf(&tx_buf);
-
-    try v1_names.storeTokenIdLabel(
-        self.allocator,
-        self.database,
-        label_hash_hex,
-        name,
-        namehash,
-        log.block_number,
-        tx_hash_hex,
-        models.EventType.name_renewed.toString(),
-    );
-
-    // Populate the in-memory label cache.
-    try self.putCachedV1Label(label_hash_hex, name);
+    const label_known = try learnControllerLabel(self, label_hash_hex, name, namehash, log, models.EventType.name_renewed.toString());
     // A renewal can be the first event to reveal a `[labelhash].eth` name's label. Bulk
     // sync leaves it to healEth2LDPlaceholders rather than flush the write buffer.
-    if (!self.write_buffer.active) _ = try self.healEth2LDPlaceholder(namehash, name);
+    if (label_known and !self.write_buffer.active) _ = try self.healEth2LDPlaceholder(namehash, name);
 
     // Suppress the event emit (BaseRegistrar is canonical). See legacy handler
     // above for the full rationale.
@@ -1818,23 +1789,10 @@ pub fn handleBasenamesControllerNameRenewed(self: *Indexer, protocol: models.Pro
     std.log.debug("Basenames Controller NameRenewed: name={s} label_hash={s} expires={d}", .{ name, label_hash_hex, expires });
 
     const namehash = v1_names.computeChildNamehash(self.root_node, name);
-    var tx_buf: [66]u8 = undefined;
-    const tx_hash_hex = log.transaction_hash.toHexBuf(&tx_buf);
-
-    try v1_names.storeTokenIdLabel(
-        self.allocator,
-        self.database,
-        label_hash_hex,
-        name,
-        namehash,
-        log.block_number,
-        tx_hash_hex,
-        models.EventType.name_renewed.toString(),
-    );
-    try self.putCachedV1Label(label_hash_hex, name);
+    const label_known = try learnControllerLabel(self, label_hash_hex, name, namehash, log, models.EventType.name_renewed.toString());
     // A renewal can be the first event to reveal a `[labelhash].eth` name's label. Bulk
     // sync leaves it to healEth2LDPlaceholders rather than flush the write buffer.
-    if (!self.write_buffer.active) _ = try self.healEth2LDPlaceholder(namehash, name);
+    if (label_known and !self.write_buffer.active) _ = try self.healEth2LDPlaceholder(namehash, name);
 
     // Suppress the event emit (base registrar is canonical). See the ENS
     // controller renewal handlers above for the full rationale.
@@ -2032,6 +1990,12 @@ fn healLabelsFromDNSName(self: *Indexer, name_bytes: []const u8, wrapped_node: H
     }
 
     if (labels.len == 0) return;
+    // A wrapped name whose wire form carries an unusable label (NUL, control
+    // bytes, a dot inside a label) heals nothing: every level keeps its placeholder.
+    for (labels) |l| ens_name.validateLabel(l) catch |err| {
+        std.log.debug("NameWrapped name carries an unusable label ({s}); skipping label healing", .{@errorName(err)});
+        return;
+    };
 
     // Build the full name string and update the wrapped node's name record
     const full_name = dns.decodeDNSNameToString(self.allocator, name_bytes) catch null;

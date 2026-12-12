@@ -63,10 +63,10 @@ const ROOT_NAMEHASH_HEX: []const u8 = "0x000000000000000000000000000000000000000
 const BATCH_CHUNK = 200;
 
 /// Arena-owned copy of a caller string in the exact form bindText would send
-/// (UTF-8-sanitized), for a static bind: long key lists must bypass the
-/// per-statement tracked-copy cap.
+/// (sanitized to storable text), for a static bind: long key lists must bypass
+/// the per-statement tracked-copy cap.
 fn arenaBindCopy(arena: std.mem.Allocator, s: []const u8) ![]const u8 {
-    const clean = try unicode.sanitizeUtf8(arena, s);
+    const clean = try unicode.sanitizeText(arena, s);
     return if (clean.ptr == s.ptr) try arena.dupe(u8, s) else clean;
 }
 

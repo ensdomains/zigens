@@ -79,20 +79,33 @@ test "validateName accepts valid names" {
 
 pub const REPLACEMENT_CHAR = "\xEF\xBF\xBD";
 
-/// Return `input` as valid UTF-8: every byte that does not start a well-formed
-/// sequence becomes U+FFFD. On-chain strings (labels, text keys/values, DNS
-/// names) are arbitrary bytes and the contracts hash them as such, so the
-/// indexer keeps the raw bytes for every hash preimage and lookup; this is
-/// applied only where a database column requires valid UTF-8 (the text bind
-/// layer), identically on both backends. Valid input is returned as-is (not
-/// copied); the caller owns the result only when `result.ptr != input.ptr`.
-pub fn sanitizeUtf8(allocator: std.mem.Allocator, input: []const u8) ![]const u8 {
-    if (std.unicode.utf8ValidateSlice(input)) return input;
+/// Whether a database text column can hold `s` as-is: valid UTF-8 with no NUL.
+/// NUL is well-formed UTF-8 but the one code point Postgres `text` rejects
+/// (22021), which is why it needs its own check next to the encoding one.
+pub fn isStorableText(s: []const u8) bool {
+    return std.unicode.utf8ValidateSlice(s) and std.mem.indexOfScalar(u8, s, 0) == null;
+}
+
+/// Return `input` as storable text: every byte that does not start a
+/// well-formed UTF-8 sequence, and every NUL, becomes U+FFFD. On-chain strings
+/// (labels, text keys/values, DNS names) are arbitrary bytes and the contracts
+/// hash them as such, so the indexer keeps the raw bytes for every hash
+/// preimage and lookup; this is applied only where a database column requires
+/// storable text (the text bind layer), identically on both backends. Storable
+/// input is returned as-is (not copied); the caller owns the result only when
+/// `result.ptr != input.ptr`.
+pub fn sanitizeText(allocator: std.mem.Allocator, input: []const u8) ![]const u8 {
+    if (isStorableText(input)) return input;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.ensureTotalCapacity(allocator, input.len + 8);
     var i: usize = 0;
     while (i < input.len) {
+        if (input[i] == 0) {
+            try out.appendSlice(allocator, REPLACEMENT_CHAR);
+            i += 1;
+            continue;
+        }
         const len = std.unicode.utf8ByteSequenceLength(input[i]) catch {
             try out.appendSlice(allocator, REPLACEMENT_CHAR);
             i += 1;
@@ -109,24 +122,38 @@ pub fn sanitizeUtf8(allocator: std.mem.Allocator, input: []const u8) ![]const u8
     return try out.toOwnedSlice(allocator);
 }
 
-test "sanitizeUtf8 leaves valid input untouched and replaces invalid bytes" {
+test "sanitizeText leaves storable input untouched and replaces invalid bytes" {
     const a = std.testing.allocator;
     const ok = "vitalik.eth \u{1F600} caf\u{e9}";
-    const same = try sanitizeUtf8(a, ok);
+    const same = try sanitizeText(a, ok);
     try std.testing.expect(same.ptr == ok.ptr);
 
     // The staging poison: a lone 0xEF lead byte followed by ASCII.
     const poison = "key\xEF\x58\x17tail";
-    const fixed = try sanitizeUtf8(a, poison);
+    const fixed = try sanitizeText(a, poison);
     defer a.free(fixed);
-    try std.testing.expect(std.unicode.utf8ValidateSlice(fixed));
+    try std.testing.expect(isStorableText(fixed));
     try std.testing.expectEqualStrings("key\xEF\xBF\xBDX\x17tail", fixed);
 
     // Truncated multi-byte sequence at the end, overlong/continuation garbage.
-    const trunc = try sanitizeUtf8(a, "ab\xE2\x82");
+    const trunc = try sanitizeText(a, "ab\xE2\x82");
     defer a.free(trunc);
     try std.testing.expectEqualStrings("ab\xEF\xBF\xBD\xEF\xBF\xBD", trunc);
-    const cont = try sanitizeUtf8(a, "\x80\xBFz");
+    const cont = try sanitizeText(a, "\x80\xBFz");
     defer a.free(cont);
     try std.testing.expectEqualStrings("\xEF\xBF\xBD\xEF\xBF\xBDz", cont);
+}
+
+test "sanitizeText replaces NUL, which is valid UTF-8 but not storable text" {
+    const a = std.testing.allocator;
+    const label = "sload\x00";
+    try std.testing.expect(std.unicode.utf8ValidateSlice(label));
+    try std.testing.expect(!isStorableText(label));
+    const fixed = try sanitizeText(a, label);
+    defer a.free(fixed);
+    try std.testing.expectEqualStrings("sload\xEF\xBF\xBD", fixed);
+
+    const mixed = try sanitizeText(a, "\x00a\xFF\x00");
+    defer a.free(mixed);
+    try std.testing.expectEqualStrings("\xEF\xBF\xBDa\xEF\xBF\xBD\xEF\xBF\xBD", mixed);
 }
