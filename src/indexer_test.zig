@@ -939,6 +939,93 @@ test "legacy-controller renewal leaves the wrapper expiry alone" {
     try std.testing.expectEqual(@as(?i64, lapsed), try F.wrapperExpiry(&database, nh));
 }
 
+// Mainnet block 14,501,860 registered the label "sload\0" (NUL included). The V1
+// handlers took the controller's string as-is, so the NUL reached a Postgres text
+// bind, which rejected it and aborted the chunk's transaction; the sync retried the
+// same chunk for eleven hours. An unusable label is now left unlearned and the
+// name keeps its [labelhash] placeholder, as the subgraph does.
+test "a controller label with a NUL byte is not learned: the name keeps its [labelhash] placeholder" {
+    const F = WrapperRenewalFixture;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    var database = try F.db_mod.Database.init(allocator, ":memory:");
+    defer database.deinit();
+    var idx = try wrapperRenewalIndexer(allocator, threaded.io(), &database);
+    defer idx.deinit();
+
+    const abi = @import("indexer/abi.zig");
+    const v1_names = @import("utils/v1_names.zig");
+    const handlers_v1 = @import("indexer/v1/handlers.zig");
+
+    const label = "sload\x00";
+    const label_hash = v1_names.computeLabelHash(label);
+    var label_hash_buf: [66]u8 = undefined;
+    const label_hash_hex = label_hash.toHexBuf(&label_hash_buf);
+    var placeholder_buf: [66]u8 = undefined;
+    const placeholder = handlers_v1.placeholderLabel(&placeholder_buf, label_hash_hex);
+    const owner = try F.Address.fromHex(F.OWNER);
+    var owner_topic = F.Hash.zero;
+    @memcpy(owner_topic.bytes[12..32], &owner.bytes);
+    const block: u64 = 14_501_860;
+    const ts: u64 = 1_648_800_000;
+    const expires: u64 = 1_680_400_905;
+
+    // Legacy controller NameRegistered(string name, bytes32 indexed label, address indexed owner, uint256 cost, uint256 expires).
+    const controller_topics = try allocator.alloc(F.Hash, 3);
+    controller_topics[0] = abi.EventSignatures.controller_name_registered_hash;
+    controller_topics[1] = label_hash;
+    controller_topics[2] = owner_topic;
+    const controller_data = try allocator.alloc(u8, 160);
+    @memset(controller_data, 0);
+    std.mem.writeInt(u256, controller_data[0..32], 0x60, .big);
+    std.mem.writeInt(u256, controller_data[32..64], 1, .big);
+    std.mem.writeInt(u256, controller_data[64..96], expires, .big);
+    std.mem.writeInt(u256, controller_data[96..128], label.len, .big);
+    @memcpy(controller_data[128 .. 128 + label.len], label);
+    var controller_log = syntheticLog(try F.Address.fromHex(F.LEGACY_CONTROLLER), controller_topics, controller_data, block, ts);
+    controller_log.log_index = 1;
+
+    // BaseRegistrar NameRegistered(uint256 indexed id, address indexed owner, uint256 expires); the id is the labelhash.
+    const registrar_topics = try allocator.alloc(F.Hash, 3);
+    registrar_topics[0] = abi.EventSignatures.base_registrar_name_registered_hash;
+    registrar_topics[1] = label_hash;
+    registrar_topics[2] = owner_topic;
+    const registrar_data = try allocator.alloc(u8, 32);
+    std.mem.writeInt(u256, registrar_data[0..32], expires, .big);
+    const registrar_log = syntheticLog(idx.config.v1_contracts.base_registrar, registrar_topics, registrar_data, block, ts);
+
+    // Chunk dispatch: controller labels are primed, then logs run in chain order (mint first).
+    try handlers_v1.primeControllerLabels(&idx, &.{controller_log});
+    try F.Indexer.handleV1BaseRegistrarNameRegistered(&idx, .v1, registrar_log);
+    try F.Indexer.handleV1ETHControllerNameRegistered(&idx, .v1, controller_log);
+
+    try std.testing.expectEqual(@as(?[]const u8, null), try idx.getCachedV1Label(label_hash_hex));
+    try std.testing.expectEqual(@as(?[]const u8, null), try v1_names.tokenIdToLabel(allocator, &database, label_hash_hex));
+
+    const namehash = v1_names.computeChildNamehash(idx.root_node, label);
+    var row = (try database.getNameByNamehashAndProtocol(namehash, .v1)).?;
+    defer row.deinit(database.allocator);
+    try std.testing.expectEqualStrings(placeholder, row.label.?);
+    const expected_name = try std.fmt.allocPrint(allocator, "{s}.eth", .{placeholder});
+    try std.testing.expectEqualStrings(expected_name, row.name.?);
+
+    var q = try F.db_mod.Query.init(&database, "SELECT COUNT(*) FROM registrations WHERE label = ? AND label_name = ?");
+    defer q.deinit();
+    try q.bindText(placeholder);
+    try q.bindText(placeholder);
+    try std.testing.expect(try q.step());
+    try std.testing.expectEqual(@as(i64, 1), q.getInt64(0));
+
+    // Neither recorded event carries the raw bytes.
+    var ev = try F.db_mod.Query.init(&database, "SELECT COUNT(*) FROM events WHERE name LIKE '[%'");
+    defer ev.deinit();
+    try std.testing.expect(try ev.step());
+    try std.testing.expectEqual(@as(i64, 2), ev.getInt64(0));
+}
+
 test "wrapper renewal: an older NameWrapped in the same chunk does not win, an unwrap clears it" {
     const F = WrapperRenewalFixture;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
