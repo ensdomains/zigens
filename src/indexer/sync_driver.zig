@@ -863,7 +863,7 @@ pub fn indexProtocol(self: *Indexer, protocol: models.Protocol, client: *rpc.Cli
 
         // Update status if tracking is enabled
         if (self.indexer_status) |status| {
-            status.current_block = to_block;
+            status.advance(to_block, zsys.timestamp());
         }
 
         self.blocks_since_checkpoint += (to_block - from_block + 1);
