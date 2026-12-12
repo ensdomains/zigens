@@ -145,6 +145,66 @@ pub fn updateNameAddressColumnBatch(db: *Database, column: NameColumn, rows: []c
     for (rows) |r| db.noteNameWriteByNamehash(r.namehash);
 }
 
+pub const NameExpiryUpdate = struct {
+    namehash: Hash,
+    expires: u64,
+};
+
+/// Batched names_write.updateV1RenewalExpiry: the registrar expiry of many V1
+/// rows in one statement per chunk, each row taking the 90-day wrapper grace
+/// from its own `is_wrapped`. One entry per namehash.
+pub fn updateV1RenewalExpiryBatch(db: *Database, rows: []const NameExpiryUpdate) !void {
+    if (rows.len == 0) return;
+    const now = zsys.timestamp();
+    var start: usize = 0;
+    while (start < rows.len) {
+        const n = @min(BATCH_ROWS, rows.len - start);
+        const chunk = rows[start .. start + n];
+        const sql = try renewalExpiryBatchSql(db.allocator, n);
+        defer db.allocator.free(sql);
+        var arena = std.heap.ArenaAllocator.init(db.allocator);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        var q = try Query.initCached(db, sql);
+        defer q.deinit();
+        for (chunk) |r| {
+            try q.bindTextStatic(r.namehash.toHexBuf(try scratch.create([66]u8)));
+            try q.bindInt64(renewalExpiryBase(r.expires));
+        }
+        try q.bindInt64(now);
+        try q.exec();
+        start += n;
+    }
+    for (rows) |r| db.noteNameWriteByNamehash(r.namehash);
+}
+
+/// Same clamp as names_write.updateV1RenewalExpiry: within 90 days of i64 max
+/// the grace addition would overflow (PG errors, SQLite degrades to REAL), and
+/// such a value means never-expires in practice.
+fn renewalExpiryBase(expires: u64) i64 {
+    if (expires > @as(u64, @intCast(std.math.maxInt(i64)))) return 0;
+    const v: i64 = @intCast(expires);
+    return if (v > std.math.maxInt(i64) - 7776000) 0 else v;
+}
+
+/// `WITH v(namehash, base) AS (VALUES …) UPDATE names SET expiry = CASE … FROM v`
+/// in the correlated-subquery form of batchedUpdateSql, so it is the same SQL on
+/// both backends. Bind order: (namehash, base) per row, then updated_at.
+fn renewalExpiryBatchSql(allocator: std.mem.Allocator, rows: usize) ![]u8 {
+    var sql: std.ArrayList(u8) = .empty;
+    errdefer sql.deinit(allocator);
+    try sql.appendSlice(allocator, "WITH v(namehash, base) AS (VALUES ");
+    for (0..rows) |i| {
+        if (i > 0) try sql.appendSlice(allocator, ", ");
+        try sql.appendSlice(allocator, "(CAST(? AS TEXT), CAST(? AS BIGINT))");
+    }
+    try sql.appendSlice(allocator,
+        \\) UPDATE names SET expiry = (SELECT CASE WHEN names.is_wrapped = 1 AND v.base > 0 THEN v.base + 7776000 ELSE v.base END FROM v WHERE v.namehash = names.namehash),
+        \\ updated_at = ? WHERE protocol = 'v1' AND EXISTS (SELECT 1 FROM v WHERE v.namehash = names.namehash)
+    );
+    return sql.toOwnedSlice(allocator);
+}
+
 pub const RegistrationRow = struct {
     protocol: models.Protocol,
     namehash: Hash,

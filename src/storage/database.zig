@@ -420,8 +420,8 @@ pub const Database = struct {
     /// - idx_v1_labels_*, idx_v1_controllers_active (V1 handler lookups)
     /// - idx_registries_*, idx_known_*_last_indexed, idx_orphaned_* (sync tracking)
     /// - idx_block_hashes_timestamp (block tracking)
-    pub fn dropSyncIndexes(self: *Database) !void {
-        return schema.dropSyncIndexes(self);
+    pub fn dropSyncIndexes(self: *Database, syncing_v2: bool) !void {
+        return schema.dropSyncIndexes(self, syncing_v2);
     }
 
     /// Recreate all indexes after bulk sync is complete.

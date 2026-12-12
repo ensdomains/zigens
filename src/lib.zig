@@ -11,6 +11,7 @@ pub const storage = struct {
     pub const Query = database.Query;
 
     pub const names = @import("storage/names.zig");
+    pub const bulk_entities = @import("storage/bulk_entities.zig");
     pub const events = @import("storage/events.zig");
     pub const resolvers = @import("storage/resolvers.zig");
     pub const resolver_records = @import("storage/resolver_records.zig");
