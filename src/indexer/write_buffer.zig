@@ -804,11 +804,15 @@ pub const WriteBuffer = struct {
         const SeqName = struct { seq: u64, name: models.Name };
         var new_names: std.ArrayList(SeqName) = .empty;
         defer new_names.deinit(self.allocator);
-        // Owner-/resolver-only updates to existing rows (the V2 bulk shape:
-        // mint Transfer + ResolverUpdated per registration) go out as one
-        // multi-row statement per column instead of one per name.
+        // Owner/registrant/resolver and registrar-expiry updates to existing rows
+        // (the bulk shapes: V2 mint Transfer + ResolverUpdated, V1 NewOwner +
+        // NameRenewed) go out as one multi-row statement per column instead of
+        // one per name. The batches run after the loop, so a name's expiry still
+        // lands after its unwrap/wrapper-state writes, as in the per-row path.
         var owner_rows: std.ArrayList(bulk_entities.NameAddressUpdate) = .empty;
         defer owner_rows.deinit(self.allocator);
+        var expiry_rows: std.ArrayList(bulk_entities.NameExpiryUpdate) = .empty;
+        defer expiry_rows.deinit(self.allocator);
         var registrant_rows: std.ArrayList(bulk_entities.NameAddressUpdate) = .empty;
         defer registrant_rows.deinit(self.allocator);
         var resolver_rows: std.ArrayList(bulk_entities.NameAddressUpdate) = .empty;
@@ -826,11 +830,12 @@ pub const WriteBuffer = struct {
                 // Apply individual updates to existing DB record
                 const namehash = Hash{ .bytes = entry.key_ptr.namehash };
                 const key_protocol = entry.key_ptr.protocol;
-                const address_only = bn.migrated_to == null and bn.expiry == null and bn.wrapper_state == null and
+                const batched_only = bn.migrated_to == null and bn.wrapper_state == null and
                     !bn.unwrap and bn.fuses_update == null and bn.wrapper_expiry_update == null and
-                    bn.wrapper_renewal == null and (bn.owner != null or bn.registrant != null or bn.resolver != null);
-                if (address_only) {
+                    bn.wrapper_renewal == null and (bn.owner != null or bn.registrant != null or bn.resolver != null or bn.expiry != null);
+                if (batched_only) {
                     if (bn.owner) |owner| try owner_rows.append(self.allocator, .{ .protocol = key_protocol, .namehash = namehash, .value = owner });
+                    if (bn.expiry) |expiry| try expiry_rows.append(self.allocator, .{ .namehash = namehash, .expires = expiry });
                     if (bn.registrant) |registrant| try registrant_rows.append(self.allocator, .{ .protocol = key_protocol, .namehash = namehash, .value = registrant });
                     if (bn.resolver) |resolver| try resolver_rows.append(self.allocator, .{ .protocol = key_protocol, .namehash = namehash, .value = resolver });
                     names_updated += 1;
@@ -872,12 +877,7 @@ pub const WriteBuffer = struct {
                     op_ns[8] += zsys.nanoTimestamp() - t0;
                     op_count[8] += 1;
                 }
-                if (bn.expiry) |expiry| {
-                    const t0 = zsys.nanoTimestamp();
-                    try names_storage.updateV1RenewalExpiry(db, namehash, expiry);
-                    op_ns[4] += zsys.nanoTimestamp() - t0;
-                    op_count[4] += 1;
-                }
+                if (bn.expiry) |expiry| try expiry_rows.append(self.allocator, .{ .namehash = namehash, .expires = expiry });
                 if (bn.resolver) |resolver| {
                     const t0 = zsys.nanoTimestamp();
                     try names_storage.updateNameResolver(db, key_protocol, namehash, resolver);
@@ -933,6 +933,12 @@ pub const WriteBuffer = struct {
             op_ns[8] += zsys.nanoTimestamp() - t0;
             op_count[8] += registrant_rows.items.len;
         }
+        if (expiry_rows.items.len > 0) {
+            const t0 = zsys.nanoTimestamp();
+            try bulk_entities.updateV1RenewalExpiryBatch(db, expiry_rows.items);
+            op_ns[4] += zsys.nanoTimestamp() - t0;
+            op_count[4] += expiry_rows.items.len;
+        }
         if (resolver_rows.items.len > 0) {
             const t0 = zsys.nanoTimestamp();
             try bulk_entities.updateNameAddressColumnBatch(db, .resolver, resolver_rows.items);
@@ -941,7 +947,7 @@ pub const WriteBuffer = struct {
         }
         stats.inserted += names_inserted;
         stats.updated += names_updated;
-        for (0..8) |i| {
+        for (0..op_ns.len) |i| {
             stats.op_ns[i] += op_ns[i];
             stats.op_count[i] += op_count[i];
         }
@@ -1218,6 +1224,52 @@ fn testAddr(n: u8) Address {
     var a: Address = .{ .bytes = [_]u8{0} ** 20 };
     a.bytes[19] = n;
     return a;
+}
+
+fn testV1Name(name: []const u8, label: []const u8, nh: Hash) models.Name {
+    return .{ .name = name, .label = label, .parent_name = "eth", .namehash = nh, .protocol = .v1, .label_hash = Hash.zero, .parent_namehash = Hash.zero, .registry = testAddr(0), .owner = testAddr(1), .registrant = testAddr(1), .resolver = testAddr(0), .token_id = 0, .canonical_id = 0, .token_version = 0, .expiry = 100, .registry_locked = false, .migrated = false, .created_block = 0, .created_at = 0, .registered_at = 0, .updated_block = 0, .updated_at = 0, .is_wrapped = false, .wrapper_fuses = null, .wrapper_expiry = null, .is_v1_name = true, .v1_label_hash = null };
+}
+
+test "flushed renewal expiries are batched and still follow the same chunk's wrapper writes" {
+    var database = try Database.init(testing.allocator, ":memory:");
+    defer database.deinit();
+    var wb = WriteBuffer.init(testing.allocator);
+    defer wb.deinit();
+    const wrapped_now = Hash{ .bytes = [_]u8{0xA1} ** 32 };
+    const plain = Hash{ .bytes = [_]u8{0xB2} ** 32 };
+    const unwrapped_now = Hash{ .bytes = [_]u8{0xC3} ** 32 };
+    try database.insertName(testV1Name("a.eth", "a", wrapped_now));
+    try database.insertName(testV1Name("b.eth", "b", plain));
+    var c = testV1Name("c.eth", "c", unwrapped_now);
+    c.is_wrapped = true;
+    c.wrapper_expiry = 5_000;
+    try database.insertName(c);
+
+    // Wrapped in this chunk, then renewed: the renewal must see is_wrapped = 1.
+    try wb.updateNameWrapperState(wrapped_now, 0, 5_000);
+    try wb.updateV1RenewalExpiry(wrapped_now, 1_000);
+    // A plain renewal next to an owner change: both go out batched.
+    try wb.updateNameOwner(.v1, plain, testAddr(7));
+    try wb.updateV1RenewalExpiry(plain, 2_000);
+    // Unwrapped in this chunk, then renewed: no grace any more.
+    try wb.clearNameWrapperState(unwrapped_now);
+    try wb.updateV1RenewalExpiry(unwrapped_now, 3_000);
+    try wb.flushNames(&database);
+
+    var a = (try database.getNameByNamehash(wrapped_now)).?;
+    defer a.deinit(database.allocator);
+    try testing.expect(a.is_wrapped);
+    try testing.expectEqual(@as(u64, 1_000 + 7_776_000), a.expiry);
+
+    var b = (try database.getNameByNamehash(plain)).?;
+    defer b.deinit(database.allocator);
+    try testing.expectEqual(@as(u64, 2_000), b.expiry);
+    try testing.expect(b.owner.eql(testAddr(7)));
+
+    var cc = (try database.getNameByNamehash(unwrapped_now)).?;
+    defer cc.deinit(database.allocator);
+    try testing.expect(!cc.is_wrapped);
+    try testing.expectEqual(@as(u64, 3_000), cc.expiry);
 }
 
 test "entity buffers dedupe and merge like the per-event writers" {

@@ -173,7 +173,7 @@ pub fn start(self: *Indexer) !void {
         syncGapWantsIndexDrop(self, &.{ .v1, .v2 }, self.v1_client))
     {
         sync_gate_close_owed = !closeSyncGateIfNotServing(self, &.{ .v1, .v2 }, &sync_gate_was_closed);
-        self.database.dropSyncIndexes() catch |err| {
+        self.database.dropSyncIndexes(self.config.v2_contracts.v2_deployment_block != 0) catch |err| {
             std.log.warn("Failed to drop sync indexes (non-fatal): {}", .{err});
         };
         self.sync_indexes_dropped = true;
@@ -392,7 +392,7 @@ pub fn startSingleProtocol(self: *Indexer, protocol: models.Protocol) !void {
             std.log.info("{s} is live in this database - keeping shared indexes for the {s} bulk sync", .{ sibling.toString(), protocol.toString() });
             self.database.ensureSyncPathIndexes();
         } else {
-            self.database.dropSyncIndexes() catch |err| {
+            self.database.dropSyncIndexes(protocol == .v2) catch |err| {
                 std.log.warn("Failed to drop sync indexes (non-fatal): {}", .{err});
             };
             self.sync_indexes_dropped = true;
