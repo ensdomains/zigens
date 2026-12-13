@@ -265,6 +265,7 @@ fn purge(db: *Database) !void {
             try db.exec("DELETE FROM " ++ t ++ " WHERE protocol = 'v1' AND resolver IN (SELECT address FROM repair_v2_resolvers)");
     }
 
+    try db.exec(schema.UNKNOWN_LABELS_NAME_ID_INDEX);
     try db.exec("DELETE FROM names WHERE protocol = 'v1' AND namehash IN (SELECT namehash FROM repair_affected)");
     try db.exec("UPDATE names SET is_reachable = 1, unreachable_since = NULL WHERE protocol = 'v1' AND is_reachable = 0");
 }

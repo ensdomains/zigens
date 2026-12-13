@@ -1015,6 +1015,7 @@ CREATE INDEX IF NOT EXISTS idx_unknown_labels_labelhash ON unknown_labels(labelh
 -- every wrap event; without this index each delete (and its reorg-capture
 -- SELECT) full-scans the table.
 CREATE INDEX IF NOT EXISTS idx_unknown_labels_namehash ON unknown_labels(namehash);
+CREATE INDEX IF NOT EXISTS idx_unknown_labels_name_id ON unknown_labels(name_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_unknown_labels_unique ON unknown_labels(labelhash, parent_node);
 
 

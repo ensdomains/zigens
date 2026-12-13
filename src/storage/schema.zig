@@ -522,6 +522,11 @@ const SYNC_DROP_INDEXES = [_][]const u8{
     "idx_unknown_labels_labelhash",
 };
 
+/// unknown_labels.name_id references names(id) ON DELETE CASCADE, so every
+/// deleted names row runs `DELETE FROM unknown_labels WHERE name_id = ?`;
+/// without this index each of those scans the whole table.
+pub const UNKNOWN_LABELS_NAME_ID_INDEX = "CREATE INDEX IF NOT EXISTS idx_unknown_labels_name_id ON unknown_labels(name_id)";
+
 const SYNC_CREATE_INDEXES = [_][]const u8{
     "CREATE INDEX IF NOT EXISTS idx_events_protocol ON events(protocol)",
     "CREATE INDEX IF NOT EXISTS idx_events_type ON events(event_type)",
@@ -588,6 +593,7 @@ const SYNC_CREATE_INDEXES = [_][]const u8{
     "CREATE INDEX IF NOT EXISTS idx_unknown_labels_tx_hash ON unknown_labels(transaction_hash)",
     "CREATE INDEX IF NOT EXISTS idx_unknown_labels_labelhash ON unknown_labels(labelhash)",
     "CREATE INDEX IF NOT EXISTS idx_unknown_labels_namehash ON unknown_labels(namehash)",
+    UNKNOWN_LABELS_NAME_ID_INDEX,
     // registrations indexes live only in schema.sql, which loadSchemaFiles skips
     // on existing DBs — a DB bootstrapped before they were added never gets them
     // unless (re)created here. protocol_namehash is also ensured at sync start
@@ -680,6 +686,8 @@ pub fn ensureSyncPathIndexes(self: *Database) void {
     // so each delete (and its reorg-capture SELECT) full-scanned the table.
     self.exec("CREATE INDEX IF NOT EXISTS idx_unknown_labels_namehash ON unknown_labels(namehash)") catch |err|
         std.log.err("ensure idx_unknown_labels_namehash failed: {}", .{err});
+    self.exec(UNKNOWN_LABELS_NAME_ID_INDEX) catch |err|
+        std.log.err("ensure idx_unknown_labels_name_id failed: {}", .{err});
     // updateNameUnwrapperState's expiry re-base runs a correlated MAX() subquery
     // against registrations per unwrap; without this index each one scans the
     // whole table (measured ~10s/stmt on a mainnet-sized DB).
