@@ -88,16 +88,23 @@ pub fn blockSpan(db: *Database, protocol: models.Protocol) !?[2]u64 {
 /// Stored logs in [from, to], in chain order. Every slice is allocated from
 /// `allocator` (an arena per replay window, in practice).
 pub fn loadRange(db: *Database, allocator: std.mem.Allocator, protocol: models.Protocol, from: u64, to: u64) ![]Row {
-    var q = try Query.init(db,
+    return loadRangeExcept(db, allocator, protocol, from, to, null);
+}
+
+/// `loadRange` without the logs of one source.
+pub fn loadRangeExcept(db: *Database, allocator: std.mem.Allocator, protocol: models.Protocol, from: u64, to: u64, skip: ?Source) ![]Row {
+    const select =
         \\SELECT block_number, log_index, tx_hash, tx_index, block_timestamp, address, topics, data, source
         \\FROM raw_logs
         \\WHERE protocol = ? AND block_number >= ? AND block_number <= ?
-        \\ORDER BY block_number, log_index
-    );
+    ;
+    const order = "\nORDER BY block_number, log_index";
+    var q = try Query.init(db, if (skip == null) select ++ order else select ++ " AND source <> ?" ++ order);
     defer q.deinit();
     try q.bindTextStatic(protocol.toString());
     try q.bindInt64(@intCast(from));
     try q.bindInt64(@intCast(to));
+    if (skip) |s| try q.bindTextStatic(@tagName(s));
 
     var rows: std.ArrayList(Row) = .empty;
     while (try q.step()) {
