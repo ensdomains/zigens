@@ -28,6 +28,7 @@ const memstat = @import("../utils/memstat.zig");
 const process_allocator = @import("../utils/process_allocator.zig");
 const ens_normalize = @import("../utils/ens_normalize.zig");
 const replay_mod = @import("replay.zig");
+const contamination_repair = @import("v1/contamination_repair.zig");
 const alias_sync = @import("v2/alias_sync.zig");
 const backfill_mod = @import("v1/backfill.zig");
 const WriteBuffer = @import("write_buffer.zig").WriteBuffer;
@@ -182,6 +183,7 @@ pub fn start(self: *Indexer) !void {
         self.database.ensureSyncPathIndexes();
         self.database.ensureCaughtUpIndexes();
     }
+    contamination_repair.runOnBoot(self);
 
     var watchdog: SyncFailureWatchdog = .init(self.config.sync_failure_exit_minutes);
     var sync_ready_owed = false;
@@ -403,6 +405,7 @@ pub fn startSingleProtocol(self: *Indexer, protocol: models.Protocol) !void {
         self.database.ensureSyncPathIndexes();
         self.database.ensureCaughtUpIndexes();
     }
+    if (protocol == .v1) contamination_repair.runOnBoot(self);
 
     var watchdog: SyncFailureWatchdog = .init(self.config.sync_failure_exit_minutes);
     var sync_ready_owed = false;

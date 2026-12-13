@@ -43,6 +43,8 @@ pub const Config = struct {
     v2_event_buffer: bool = true,
     /// Store every fetched V1 log in raw_logs so `--backfill` can rebuild V1 without the RPC.
     raw_log_cache: bool = true,
+    /// Run the one-time V1 contamination repair at boot (V1_REPAIR_ON_BOOT, default off).
+    v1_repair_on_boot: bool = false,
     /// Prefetch names rows per ordered dispatch so the ResolverUpdated storm
     /// is served from memory instead of per-event point lookups
     /// (NAME_PREFETCH, default on). Ops escape hatch: 0 restores per-event
@@ -199,6 +201,7 @@ pub const Config = struct {
             .api_integrity_check = env_mod.getEnvBool(&env_map, "API_INTEGRITY_CHECK", false),
             .v2_event_buffer = env_mod.getEnvBool(&env_map, "V2_EVENT_BUFFER", true),
             .raw_log_cache = env_mod.getEnvBool(&env_map, "RAW_LOG_CACHE", true),
+            .v1_repair_on_boot = env_mod.getEnvBool(&env_map, "V1_REPAIR_ON_BOOT", false),
             .name_prefetch = env_mod.getEnvBool(&env_map, "NAME_PREFETCH", true),
             .rate_limit_per_second = env_mod.getEnvInt(&env_map, u32, "RATE_LIMIT_PER_SECOND", 15),
             .rpc_rate_limit_per_second = env_mod.getEnvInt(&env_map, u32, "RPC_RATE_LIMIT_PER_SECOND", env_mod.getEnvInt(&env_map, u32, "RATE_LIMIT_PER_SECOND", 15)),

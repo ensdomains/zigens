@@ -10,7 +10,7 @@ pub const std_options: std.Options = .{
     .log_level = .info, // Only show info, warn, err (no debug)
 };
 
-const CliMode = enum { index, backfill };
+const CliMode = enum { index, backfill, repair };
 
 fn printHelp() void {
     std.debug.print(
@@ -22,6 +22,7 @@ fn printHelp() void {
         \\  --from-block <BLOCK>    Start indexing from this block number
         \\  --to-block <BLOCK>      Stop indexing at this block number (default: continuous)
         \\  --backfill              Rebuild names table from stored events (no RPC needed)
+        \\  --repair-only           Run the one-time V1 contamination repair and exit
         \\  --help                  Show this help message
         \\
         \\Configuration is loaded from .env file. Command-line flags override .env values.
@@ -46,6 +47,8 @@ fn parseArgs(process_args: std.process.Args, cfg: *config.Config) !CliArgs {
             std.process.exit(0);
         } else if (std.mem.eql(u8, arg, "--backfill")) {
             mode = .backfill;
+        } else if (std.mem.eql(u8, arg, "--repair-only")) {
+            mode = .repair;
         } else if (std.mem.eql(u8, arg, "--from-block")) {
             if (args.next()) |block_str| {
                 from_block = try std.fmt.parseInt(u64, block_str, 10);
@@ -115,7 +118,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // In backfill mode, disable status server and webhooks to avoid DB lock contention
-    if (mode == .backfill) {
+    if (mode == .backfill or mode == .repair) {
         cfg.status_port = null;
         cfg.webhooks_enabled = false;
     }
@@ -139,6 +142,7 @@ pub fn main(init: std.process.Init) !void {
             try idx.database.setSyncReady(.v1, true);
             std.log.info("Backfill complete. Exiting.", .{});
         },
+        .repair => _ = try @import("indexer/v1/contamination_repair.zig").run(&idx),
         .index => {
             std.log.info("V1 RPC: [CONFIGURED]", .{});
             std.log.info("Start block: {d}", .{cfg.start_block});
