@@ -66,15 +66,12 @@ TEXT_SHA256_FUNCTION = (
 INDEX_OVERRIDES = {
     "idx_names_name": "CREATE INDEX IF NOT EXISTS idx_names_name ON names USING hash (name);",
     "idx_names_label": "CREATE INDEX IF NOT EXISTS idx_names_label ON names USING hash (label);",
-    "idx_names_parent_name": "CREATE INDEX IF NOT EXISTS idx_names_parent_name ON names USING hash (parent_name);",
+    # No Postgres form: idx_names_parent_name_name leads with parent_name and serves
+    # the same lookups, and a hash index over a column where millions of rows share
+    # one value ('eth') builds in hours (one bucket, an ever-longer overflow chain).
+    "idx_names_parent_name": "",
     "idx_names_parent_name_name": "CREATE INDEX IF NOT EXISTS idx_names_parent_name_name ON names (parent_name, left(name, 256), protocol);",
-    "idx_names_subdomain_count": (
-        "CREATE INDEX IF NOT EXISTS idx_names_subdomain_count\n"
-        "ON names USING hash (parent_name)\n"
-        "WHERE is_reachable = 1\n"
-        "  AND NOT (owner = '0x0000000000000000000000000000000000000000'\n"
-        "       AND resolver = '0x0000000000000000000000000000000000000000');"
-    ),
+    "idx_names_subdomain_count": "",
     "idx_events_name": "CREATE INDEX IF NOT EXISTS idx_events_name ON events USING hash (name);",
     "idx_event_attributions_name": "CREATE INDEX IF NOT EXISTS idx_event_attributions_name ON event_attributions USING hash (name);",
     "idx_v1_labels_label": "CREATE INDEX IF NOT EXISTS idx_v1_labels_label ON v1_labels USING hash (label);",
