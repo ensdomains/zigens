@@ -29,11 +29,11 @@ pub const Outcome = struct {
     affected: u64 = 0,
     v2_resolvers: u64 = 0,
     replayed_logs: u64 = 0,
-    unrebuilt: u64 = 0,
+    without_row: u64 = 0,
     skipped: bool = false,
 };
 
-const SCRATCH = [_][]const u8{ "repair_v2_contracts", "repair_v2_resolvers", "repair_bad_contracts", "repair_affected" };
+const SCRATCH = [_][]const u8{ "repair_v2_contracts", "repair_v2_resolvers", "repair_bad_contracts", "repair_bad_events", "repair_affected" };
 
 const V2_ONLY_TABLES = [_][]const u8{
     "registries",
@@ -45,7 +45,7 @@ const V2_ONLY_TABLES = [_][]const u8{
     "alias_work",
 };
 
-const BAD_EVENT_KEYS = "(SELECT tx_hash, log_index FROM events WHERE protocol = 'v1' AND contract_address IN (SELECT address FROM repair_bad_contracts))";
+const BAD_EVENT_KEYS = "(SELECT tx_hash, log_index FROM repair_bad_events)";
 
 pub fn runOnBoot(self: *Indexer) void {
     if (!self.config.v1_repair_on_boot) return;
@@ -73,8 +73,11 @@ pub fn run(self: *Indexer) !Outcome {
         self.pending_wrapper_renewals.clearRetainingCapacity();
     }
 
+    // Autovacuum never analyzes temporary tables; without statistics Postgres
+    // plans every join against them as a full scan of the 50M-row events table.
     try createScratch(db);
     try collectV2Contracts(self);
+    try db.exec("ANALYZE repair_v2_contracts");
     var outcome: Outcome = .{};
     try db.exec(
         \\INSERT INTO repair_affected
@@ -84,9 +87,14 @@ pub fn run(self: *Indexer) !Outcome {
         \\SELECT namehash FROM names WHERE protocol = 'v1'
         \\  AND (is_alias = 1 OR registry IN (SELECT address FROM repair_v2_contracts))
     );
+    try db.exec("ANALYZE repair_affected");
     outcome.affected = try count(db, "SELECT COUNT(*) FROM repair_affected");
     outcome.v2_resolvers = try collectV2OnlyResolvers(self);
+    try db.exec("ANALYZE repair_v2_resolvers");
     try db.exec("INSERT INTO repair_bad_contracts SELECT address FROM repair_v2_contracts UNION SELECT address FROM repair_v2_resolvers");
+    try db.exec("ANALYZE repair_bad_contracts");
+    try db.exec("INSERT INTO repair_bad_events SELECT tx_hash, log_index FROM events WHERE protocol = 'v1' AND contract_address IN (SELECT address FROM repair_bad_contracts)");
+    try db.exec("ANALYZE repair_bad_events");
 
     if (outcome.affected == 0 and outcome.v2_resolvers == 0 and
         try count(db, "SELECT COUNT(*) FROM known_subregistries WHERE protocol = 'v1'") == 0 and
@@ -112,10 +120,9 @@ pub fn run(self: *Indexer) !Outcome {
     _ = try backfill.preMigrationPass(self, " AND t.namehash IN (SELECT namehash FROM repair_affected)");
     try db.exec("DELETE FROM names WHERE protocol = 'v1' AND (is_alias = 1 OR registry IN (SELECT address FROM repair_v2_contracts))");
 
-    outcome.unrebuilt = try count(db,
+    outcome.without_row = try count(db,
         \\SELECT COUNT(*) FROM repair_affected a
         \\WHERE NOT EXISTS (SELECT 1 FROM names n WHERE n.protocol = 'v1' AND n.namehash = a.namehash)
-        \\  AND EXISTS (SELECT 1 FROM events e WHERE e.protocol = 'v1' AND e.namehash = a.namehash)
     );
     try dropScratch(db);
     try markDone(db, outcome.affected);
@@ -123,8 +130,8 @@ pub fn run(self: *Indexer) !Outcome {
 
     self.clearKnownResolverCache();
     self.pending_resolver_backfills.clearRetainingCapacity();
-    std.log.info("V1 contamination repair complete: {d} names rebuilt from {d} logs, {d} V2-only resolvers dropped, {d} affected names with V1 events left without a row, {d}s", .{
-        outcome.affected, outcome.replayed_logs, outcome.v2_resolvers, outcome.unrebuilt, @divFloor(zsys.milliTimestamp() - started, 1000),
+    std.log.info("V1 contamination repair complete: {d} affected names rebuilt from {d} logs ({d} left without a row: V2-only names, or V1 names the logs did not recreate), {d} V2-only resolvers dropped, {d}s", .{
+        outcome.affected, outcome.replayed_logs, outcome.without_row, outcome.v2_resolvers, @divFloor(zsys.milliTimestamp() - started, 1000),
     });
     return outcome;
 }
@@ -134,6 +141,7 @@ fn createScratch(db: *Database) !void {
     try db.exec("CREATE TEMP TABLE repair_v2_contracts (address TEXT PRIMARY KEY)");
     try db.exec("CREATE TEMP TABLE repair_v2_resolvers (address TEXT PRIMARY KEY)");
     try db.exec("CREATE TEMP TABLE repair_bad_contracts (address TEXT PRIMARY KEY)");
+    try db.exec("CREATE TEMP TABLE repair_bad_events (tx_hash TEXT NOT NULL, log_index BIGINT NOT NULL)");
     try db.exec("CREATE TEMP TABLE repair_affected (namehash TEXT PRIMARY KEY)");
 }
 
@@ -256,7 +264,6 @@ fn purge(db: *Database) !void {
         if (comptime std.mem.startsWith(u8, t, "resolver_"))
             try db.exec("DELETE FROM " ++ t ++ " WHERE protocol = 'v1' AND resolver IN (SELECT address FROM repair_v2_resolvers)");
     }
-    try db.exec("DELETE FROM raw_logs WHERE protocol = 'v1' AND source = 'resolver' AND address IN (SELECT address FROM repair_v2_resolvers)");
 
     try db.exec("DELETE FROM names WHERE protocol = 'v1' AND namehash IN (SELECT namehash FROM repair_affected)");
     try db.exec("UPDATE names SET is_reachable = 1, unreachable_since = NULL WHERE protocol = 'v1' AND is_reachable = 0");
@@ -346,6 +353,13 @@ fn replayWindow(self: *Indexer, sets: *const MatchSets, from: u64, to: u64) !u64
     defer self.clearBlockTimestampCache();
     const a = arena.allocator();
     const rows = try raw_logs.loadRangeExcept(self.database, a, .v1, from, to, .resolver);
+    {
+        var q = try Query.init(self.database, "DELETE FROM raw_logs WHERE protocol = 'v1' AND block_number >= ? AND block_number <= ? AND source = 'resolver' AND address IN (SELECT address FROM repair_v2_resolvers)");
+        defer q.deinit();
+        try q.bindInt64(@intCast(from));
+        try q.bindInt64(@intCast(to));
+        try q.exec();
+    }
 
     var lists: [std.meta.fields(raw_logs.Source).len]std.ArrayList(rpc.Log) = @splat(.empty);
     var hits: u64 = 0;
