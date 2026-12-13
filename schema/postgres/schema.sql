@@ -274,7 +274,7 @@ CREATE INDEX IF NOT EXISTS idx_names_v1_label_hash ON names(v1_label_hash);
 CREATE INDEX IF NOT EXISTS idx_names_wrapper_expiry ON names(wrapper_expiry);
 CREATE INDEX IF NOT EXISTS idx_names_registrant ON names(registrant);
 CREATE INDEX IF NOT EXISTS idx_names_parent_namehash ON names(parent_namehash);
-CREATE INDEX IF NOT EXISTS idx_names_parent_name ON names USING hash (parent_name);
+
 -- Placeholder-ledger seed; see idx_events_placeholder_name.
 CREATE INDEX IF NOT EXISTS idx_names_placeholder_parent ON names(parent_name)
   WHERE parent_name LIKE 'canonicalId:%';
@@ -311,11 +311,7 @@ CREATE INDEX IF NOT EXISTS idx_names_alias_probe ON names(registry, canonical_id
 --   2. SQL COUNT against a partial index is fast enough (O(matching rows) per parent),
 --      bounded by typical subdomain counts (0–10 for most names).
 --   3. Zero counter-drift surface: correctness is structural, not coordination-dependent.
-CREATE INDEX IF NOT EXISTS idx_names_subdomain_count
-ON names USING hash (parent_name)
-WHERE is_reachable = 1
-  AND NOT (owner = '0x0000000000000000000000000000000000000000'
-       AND resolver = '0x0000000000000000000000000000000000000000');
+
 
 
 -- ============================================================================

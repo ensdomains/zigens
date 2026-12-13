@@ -738,7 +738,6 @@ const SYNC_CREATE_ALIAS_EDGE_INDEX = "CREATE INDEX IF NOT EXISTS idx_names_alias
 const SYNC_CREATE_NAMES_INDEXES = [_][]const u8{
     "CREATE INDEX IF NOT EXISTS idx_names_created_at ON names(created_at, namehash)",
     "CREATE INDEX IF NOT EXISTS idx_names_token_id ON names(token_id)",
-    "CREATE INDEX IF NOT EXISTS idx_names_parent_name ON names(parent_name)",
     "CREATE INDEX IF NOT EXISTS idx_names_canonical_id_registry ON names(canonical_id, registry)",
     "CREATE INDEX IF NOT EXISTS idx_names_canonical_id ON names(canonical_id)",
     "CREATE INDEX IF NOT EXISTS idx_names_is_reachable ON names(protocol, is_reachable)",
@@ -772,9 +771,7 @@ const TEXT_INDEXES_PG = [_][]const u8{
     "CREATE INDEX IF NOT EXISTS idx_event_attributions_name ON event_attributions USING hash (name)",
     "CREATE INDEX IF NOT EXISTS idx_names_name ON names USING hash (name)",
     "CREATE INDEX IF NOT EXISTS idx_names_label ON names USING hash (label)",
-    "CREATE INDEX IF NOT EXISTS idx_names_parent_name ON names USING hash (parent_name)",
     "CREATE INDEX IF NOT EXISTS idx_names_parent_name_name ON names (parent_name, left(name, 256), protocol)",
-    "CREATE INDEX IF NOT EXISTS idx_names_subdomain_count ON names USING hash (parent_name) WHERE is_reachable = 1 AND NOT (owner = '0x0000000000000000000000000000000000000000' AND resolver = '0x0000000000000000000000000000000000000000')",
     "CREATE INDEX IF NOT EXISTS idx_name_history_protocol_name ON name_history USING hash (name)",
     "CREATE INDEX IF NOT EXISTS idx_v1_labels_label ON v1_labels USING hash (label)",
     "CREATE INDEX IF NOT EXISTS idx_resolver_texts_key ON resolver_texts USING hash (key)",
@@ -806,12 +803,10 @@ const PG_TEXT_INDEX_SPECS = [_]PgTextIndexSpec{
     .{ .name = "idx_event_attributions_name", .marker = "USING hash", .create = TEXT_INDEXES_PG[1] },
     .{ .name = "idx_names_name", .marker = "USING hash", .create = TEXT_INDEXES_PG[2] },
     .{ .name = "idx_names_label", .marker = "USING hash", .create = TEXT_INDEXES_PG[3] },
-    .{ .name = "idx_names_parent_name", .marker = "USING hash", .create = TEXT_INDEXES_PG[4] },
-    .{ .name = "idx_names_parent_name_name", .marker = "left", .create = TEXT_INDEXES_PG[5] },
-    .{ .name = "idx_names_subdomain_count", .marker = "USING hash", .create = TEXT_INDEXES_PG[6] },
-    .{ .name = "idx_name_history_protocol_name", .marker = "USING hash", .create = TEXT_INDEXES_PG[7] },
-    .{ .name = "idx_v1_labels_label", .marker = "USING hash", .create = TEXT_INDEXES_PG[8] },
-    .{ .name = "idx_resolver_texts_key", .marker = "USING hash", .create = TEXT_INDEXES_PG[9] },
+    .{ .name = "idx_names_parent_name_name", .marker = "left", .create = TEXT_INDEXES_PG[4] },
+    .{ .name = "idx_name_history_protocol_name", .marker = "USING hash", .create = TEXT_INDEXES_PG[5] },
+    .{ .name = "idx_v1_labels_label", .marker = "USING hash", .create = TEXT_INDEXES_PG[6] },
+    .{ .name = "idx_resolver_texts_key", .marker = "USING hash", .create = TEXT_INDEXES_PG[7] },
 };
 
 /// Tables whose SQLite UNIQUE key holds unbounded text. Postgres drops that table
@@ -819,9 +814,9 @@ const PG_TEXT_INDEX_SPECS = [_]PgTextIndexSpec{
 /// TEXT_INDEXES_PG); each has exactly one UNIQUE constraint.
 const PgHashedUnique = struct { table: []const u8, create: []const u8 };
 const PG_HASHED_UNIQUES = [_]PgHashedUnique{
-    .{ .table = "resolver_texts", .create = TEXT_INDEXES_PG[10] },
-    .{ .table = "resolver_datas", .create = TEXT_INDEXES_PG[11] },
-    .{ .table = "resolver_aliases", .create = TEXT_INDEXES_PG[12] },
+    .{ .table = "resolver_texts", .create = TEXT_INDEXES_PG[8] },
+    .{ .table = "resolver_datas", .create = TEXT_INDEXES_PG[9] },
+    .{ .table = "resolver_aliases", .create = TEXT_INDEXES_PG[10] },
 };
 
 /// Converts only indexes that exist in their old form. A missing one is left
