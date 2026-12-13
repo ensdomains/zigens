@@ -128,6 +128,67 @@ defer query.deinit();
 while (try query.next()) |row| { ... }
 ```
 
+### Operating a Postgres bulk sync (mainnet)
+
+Lessons from the 2026-12-12 V1 mainnet incident (a redeploy mid-sync put the indexer in a
+two-hour restart loop). Read this before restarting, redeploying, or "optimizing" a running sync.
+
+- **A restart is not free. Know what boot does against the database as it is now.**
+  `Database.init` runs `schema.migrate()` and `loadSchemaFiles()` on every start, against the
+  real state of the database, including indexes a bulk sync dropped or an operator dropped by
+  hand. Before restarting a running sync, read `src/storage/schema.zig` (`migrate`,
+  `convertPgTextIndexes`, `ensureCaughtUpIndexes`, `dropSyncIndexes`, `createSyncIndexes`) and
+  `src/indexer/sync_driver.zig` and work out what will execute. Estimate startup from that code
+  path, never from how long the previous deploy took. A Dokploy redeploy of a compose rebuilds
+  the image (6-8 min) and recreates every container in it, including the API.
+- **Do not restart a healthy sync for a change that can wait.** Batch code changes and env
+  changes (RPC key, tuning) into one restart, and prefer doing it at a checkpoint boundary or
+  after the sync reaches the head. A fix that only encodes what an operator already did by hand
+  does not need to ship mid-sync.
+- **`DATABASE_STATEMENT_TIMEOUT` applies to every statement, including `CREATE INDEX` and
+  anything `migrate()` runs.** The mainnet compose sets 3600 s. A statement cancelled in
+  `migrate()` (`ERROR 57014 canceling statement due to statement timeout`) fails the boot, the
+  container restarts, and the same statement starts again from zero: an unbounded loop. Any
+  index build that can exceed the timeout must lift it for the session (`SET statement_timeout
+  = 0`, restore afterwards), and every index build at mainnet size can.
+- **Index build costs at mainnet size (2026-12):** `names` is ~3.8 GB / 487k heap blocks,
+  `events` 28M+ rows. Hash indexes (`TEXT_INDEXES_PG`: `idx_names_name`, `idx_names_label`,
+  `idx_names_parent_name`, ...) build serially on one core, over an hour each, and the build
+  slows as the index grows. Postgres parallelises only B-tree, GIN and BRIN builds
+  (`max_parallel_maintenance_workers`, default 2). `createSyncIndexes` runs its statements one
+  after another on one connection: budget 2+ hours after the head is reached, and the
+  statement timeout applies there too.
+- **Diagnosing a silent startup.** Indexer at 0% CPU and ~1 MiB with no log line after
+  `Database: ...`, and Postgres pinned at exactly one core, means a serial index build. Ask the
+  operator to run, in the Postgres container:
+  `SELECT p.phase, p.blocks_done, p.blocks_total, now()-a.query_start AS running, left(a.query,80)
+  FROM pg_stat_progress_create_index p JOIN pg_stat_activity a USING (pid);`
+  Check the indexer log for `57014` before predicting when it finishes. Do not cancel the
+  statement: with the boot path as it was, that only restarts the same build.
+- **Killing the indexer does not kill its statement.** Postgres notices a vanished client only
+  at the next socket interaction, and `client_connection_check_interval` is 0 by default, so a
+  `CREATE INDEX` started by a container that was since removed keeps running (until its own
+  statement timeout) and keeps its `SHARE` lock on the table. The replacement container's
+  boot then blocks on the first write to that table (`wait_event_type = Lock`). Before and
+  after any restart, list the live statements with
+  `SELECT pid, state, wait_event_type, now()-query_start, left(query,90) FROM pg_stat_activity
+  WHERE datname = current_database() AND state <> 'idle' AND pid <> pg_backend_pid();`
+  and cancel orphans with `pg_cancel_backend(pid)`. Never redeploy while a build is running.
+- **When a bulk sync slows down, check index maintenance first:** `pg_stat_user_indexes`
+  (`idx_scan`) on `names` shows which indexes nothing reads during the sync. Writes to a table
+  with ~13 btrees are CPU-bound on the single Postgres backend; dropping the unread indexes
+  took the names flush from 15-36 s to 1-2 s per chunk. Anything dropped by hand must also be
+  on the bulk-mode drop list (`SYNC_DROP_INDEXES` / `dropSyncIndexes`) so the code and the
+  database agree, and must be in `createSyncIndexes` so it returns at the end.
+- **Verify Postgres behaviour against the manual for the version the compose runs
+  (`postgres:18`) before relying on it**: Context7 `/websites/postgresql` with `version: "18"`.
+  Things that were guessed wrong here: that index builds parallelise, that a startup estimate
+  could be extrapolated linearly, and that no timeout applied to DDL.
+- **Keep the operator informed with facts, not projections.** Give the state (what statement is
+  running, what the progress view says), the mechanism, and the floor of the remaining time.
+  Say when an earlier estimate was wrong and why. A check that is scheduled must actually run:
+  a timer killed by the shell is not a check.
+
 ### Testing Patterns
 
 Test files in `tests/` or alongside source as `*_test.zig`. Use helpers from `tests/helpers.zig`.
