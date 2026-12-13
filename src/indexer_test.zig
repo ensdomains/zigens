@@ -1725,6 +1725,11 @@ test "V1 contamination repair undoes the V2 phases' writes and leaves V1 data as
     try database.exec("INSERT INTO known_resolvers (protocol, address, first_seen_block, last_indexed_block) VALUES ('v1', '" ++ v2_resolver ++ "', 26200010, 26200010)");
     try database.exec("INSERT INTO resolver_texts (namehash, resolver, key, value, protocol, block_number, transaction_hash, timestamp) VALUES ('0x00', '" ++ v2_resolver ++ "', 'url', 'x', 'v1', 26200011, '0x00', 0)");
     try database.exec("INSERT INTO known_subregistries (protocol, address, first_seen_block, last_indexed_block) VALUES ('v1', '0x6666666666666666666666666666666666666666', 26200012, 26200012)");
+    try @import("storage/raw_logs.zig").insertBatch(&database, .v1, &.{.{
+        .log = try L.log(allocator, try F.Address.fromHex(v2_resolver), &.{ F.abi.EventSignatures.legacy_addr_changed_hash, alice }, try F.addressWord(allocator, target), 26_200_013),
+        .block_timestamp = 0,
+        .source = .resolver,
+    }});
     {
         var q = try Q.init(&database, "UPDATE names SET is_reachable = 0, unreachable_since = 1 WHERE protocol = 'v1' AND namehash = ?");
         defer q.deinit();
@@ -1736,7 +1741,7 @@ test "V1 contamination repair undoes the V2 phases' writes and leaves V1 data as
     const outcome = try repair.run(&idx);
     try std.testing.expectEqual(@as(u64, 2), outcome.affected);
     try std.testing.expectEqual(@as(u64, 1), outcome.v2_resolvers);
-    try std.testing.expectEqual(@as(u64, 0), outcome.unrebuilt);
+    try std.testing.expectEqual(@as(u64, 1), outcome.without_row);
     try std.testing.expectEqualStrings(clean, try v1Snapshot(allocator, &database));
 
     const Count = struct {
@@ -1751,6 +1756,8 @@ test "V1 contamination repair undoes the V2 phases' writes and leaves V1 data as
     try std.testing.expectEqual(@as(i64, 0), try Count.of(&database, "SELECT COUNT(*) FROM known_resolvers WHERE address = '" ++ v2_resolver ++ "'"));
     try std.testing.expectEqual(@as(i64, 1), try Count.of(&database, "SELECT COUNT(*) FROM known_resolvers WHERE address = '0x2222222222222222222222222222222222222222'"));
     try std.testing.expectEqual(@as(i64, 0), try Count.of(&database, "SELECT COUNT(*) FROM known_subregistries"));
+    try std.testing.expectEqual(@as(i64, 0), try Count.of(&database, "SELECT COUNT(*) FROM raw_logs WHERE address = '" ++ v2_resolver ++ "'"));
+    try std.testing.expectEqual(@as(i64, 1), try Count.of(&database, "SELECT COUNT(*) FROM raw_logs WHERE source = 'resolver' AND address = '0x2222222222222222222222222222222222222222'"));
     try std.testing.expectEqual(@as(i64, 0), try Count.of(&database, "SELECT COUNT(*) FROM names WHERE is_reachable = 0"));
 
     try std.testing.expect((try repair.run(&idx)).skipped);
