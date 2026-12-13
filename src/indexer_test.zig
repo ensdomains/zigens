@@ -2176,3 +2176,18 @@ test "a .eth name known only by its hash takes its label from a renewal, down to
     try Check.healed(&database, allocator, labels[0], nodes[0]);
     try Check.healed(&database, allocator, labels[1], nodes[1]);
 }
+
+test "a pass indexes only its own protocol's contracts, whatever the block range" {
+    const sync_driver = @import("indexer/sync_driver.zig");
+    const v1_start: u64 = 3_327_417;
+    const v2_dep: u64 = 26_105_294;
+    const past_v2 = sync_driver.rangePhases(.v1, v1_start, 0, v2_dep, 26_110_001, 26_120_000);
+    try std.testing.expect(past_v2.v1);
+    try std.testing.expect(!past_v2.v2);
+    const v2_pass = sync_driver.rangePhases(.v2, v1_start, 0, v2_dep, 26_110_001, 26_120_000);
+    try std.testing.expect(v2_pass.v2);
+    try std.testing.expect(!v2_pass.v1);
+    try std.testing.expectEqual(sync_driver.RangePhases{ .v1 = false, .v2 = false }, sync_driver.rangePhases(.v2, v1_start, 0, v2_dep, 20_000_001, 20_010_000));
+    try std.testing.expectEqual(sync_driver.RangePhases{ .v1 = false, .v2 = false }, sync_driver.rangePhases(.v1, v1_start, 20_000_000, v2_dep, 20_000_001, 20_010_000));
+    try std.testing.expectEqual(sync_driver.RangePhases{ .v1 = false, .v2 = false }, sync_driver.rangePhases(.v2, v1_start, 0, 0, 26_110_001, 26_120_000));
+}
