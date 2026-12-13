@@ -2019,7 +2019,7 @@ test "index rebuilds run without the statement timeout and put it back afterward
     const after_sync = try showStatementTimeout(database);
     defer allocator.free(after_sync);
     try testing.expectEqualStrings("7s", after_sync);
-    try testing.expect(try indexExists(database, "idx_names_parent_name"));
+    try testing.expect(try indexExists(database, "idx_names_parent_name_name"));
 
     database.ensureCaughtUpIndexes();
     const after_ensure = try showStatementTimeout(database);
@@ -2085,7 +2085,6 @@ test "a boot during a bulk sync does not rebuild the indexes the sync dropped" {
         "idx_names_parent_name_name",
         "idx_names_name",
         "idx_names_label",
-        "idx_names_parent_name",
         "idx_names_is_normalized",
     };
     try database.dropSyncIndexes(true);
@@ -2109,7 +2108,10 @@ test "bulk sync drops the API-only names indexes and the rebuild restores them" 
     const database = try helpers.createTestDatabase(allocator);
     defer helpers.destroyTestDatabase(allocator, database);
 
-    const api_only = [_][]const u8{ "idx_names_created_at", "idx_names_token_id", "idx_names_parent_name" };
+    const api_only: []const []const u8 = if (database.isPostgres())
+        &.{ "idx_names_created_at", "idx_names_token_id" }
+    else
+        &.{ "idx_names_created_at", "idx_names_token_id", "idx_names_parent_name" };
     const v2_lookup = "idx_names_canonical_id_registry";
     for (api_only) |n| try testing.expect(try indexExists(database, n));
     try testing.expect(try indexExists(database, v2_lookup));
