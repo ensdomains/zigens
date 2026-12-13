@@ -120,6 +120,7 @@ services:
       - FINALITY_ENABLED=true
       # Keeps every fetched log so a V1 --backfill can rebuild from them.
       - RAW_LOG_CACHE=true
+      - V1_REPAIR_ON_BOOT=${V1_REPAIR_ON_BOOT:-false}
       - WEBHOOKS_ENABLED=false
     healthcheck:
       test: ["CMD", "/app/healthcheck.sh"]
