@@ -1620,6 +1620,14 @@ test "V1 --backfill rebuilds from raw_logs exactly what live indexing wrote" {
 }
 
 test "V1 contamination repair undoes the V2 phases' writes and leaves V1 data as live indexing wrote it" {
+    try checkContaminationRepair(100_000);
+}
+
+test "V1 contamination repair replays a window too dense to load at once in block-aligned slices" {
+    try checkContaminationRepair(1);
+}
+
+fn checkContaminationRepair(window_rows: usize) !void {
     const F = LegacyRegistryFixture;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1661,6 +1669,11 @@ test "V1 contamination repair undoes the V2 phases' writes and leaves V1 data as
         fn log(a: std.mem.Allocator, address: F.Address, topics: []const F.Hash, data: []const u8, block: u64) !rpc.Log {
             return syntheticLog(address, try a.dupe(F.Hash, topics), try a.dupe(u8, data), block, 1_500_000_000 + block);
         }
+        fn logAt(a: std.mem.Allocator, address: F.Address, topics: []const F.Hash, data: []const u8, block: u64, log_index: u32) !rpc.Log {
+            var l = try log(a, address, topics, data, block);
+            l.log_index = log_index;
+            return l;
+        }
         fn labelReserved(a: std.mem.Allocator, registry: F.Address, label: []const u8, block: u64) !rpc.Log {
             const label_hash = try F.hash_mod.keccak256(a, label);
             var data = [_]u8{0} ** 128;
@@ -1678,7 +1691,7 @@ test "V1 contamination repair undoes the V2 phases' writes and leaves V1 data as
     };
     var registry = [_]rpc.Log{
         try L.log(allocator, c.ens_registry, &.{ F.abi.EventSignatures.new_owner_hash, eth, alice_label }, try F.addressWord(allocator, owner), 9_400_001),
-        try L.log(allocator, c.ens_registry, &.{ F.abi.EventSignatures.new_resolver_hash, alice }, try F.addressWord(allocator, v1_resolver), 9_400_002),
+        try L.logAt(allocator, c.ens_registry, &.{ F.abi.EventSignatures.new_resolver_hash, alice }, try F.addressWord(allocator, v1_resolver), 9_400_001, 1),
         try L.log(allocator, c.ens_registry, &.{ F.abi.EventSignatures.new_owner_hash, eth, bob_label }, try F.addressWord(allocator, bob_owner), 9_400_003),
     };
     var resolver_logs = [_]rpc.Log{
@@ -1738,12 +1751,6 @@ test "V1 contamination repair undoes the V2 phases' writes and leaves V1 data as
         try q.exec();
     }
 
-    const outcome = try repair.run(&idx);
-    try std.testing.expectEqual(@as(u64, 2), outcome.affected);
-    try std.testing.expectEqual(@as(u64, 1), outcome.v2_resolvers);
-    try std.testing.expectEqual(@as(u64, 1), outcome.without_row);
-    try std.testing.expectEqualStrings(clean, try v1Snapshot(allocator, &database));
-
     const Count = struct {
         fn of(d: *F.db_mod.Database, comptime sql: []const u8) !i64 {
             var q = try Q.init(d, sql);
@@ -1752,6 +1759,20 @@ test "V1 contamination repair undoes the V2 phases' writes and leaves V1 data as
             return q.getInt64(0);
         }
     };
+
+    // A test range replays and measures, then leaves the database as it found it.
+    const contaminated = try v1Snapshot(allocator, &database);
+    const trial = try repair.runWith(&idx, .{ .window_rows = window_rows, .test_range = .{ 0, std.math.maxInt(u64) } });
+    try std.testing.expectEqual(@as(u64, 2), trial.affected);
+    try std.testing.expectEqual(@as(u64, 1), trial.without_row);
+    try std.testing.expectEqualStrings(contaminated, try v1Snapshot(allocator, &database));
+    try std.testing.expectEqual(@as(i64, 1), try Count.of(&database, "SELECT COUNT(*) FROM raw_logs WHERE address = '" ++ v2_resolver ++ "'"));
+
+    const outcome = try repair.runWith(&idx, .{ .window_rows = window_rows });
+    try std.testing.expectEqual(@as(u64, 2), outcome.affected);
+    try std.testing.expectEqual(@as(u64, 1), outcome.v2_resolvers);
+    try std.testing.expectEqual(@as(u64, 1), outcome.without_row);
+    try std.testing.expectEqualStrings(clean, try v1Snapshot(allocator, &database));
     try std.testing.expectEqual(@as(i64, 0), try Count.of(&database, "SELECT COUNT(*) FROM resolver_texts WHERE resolver = '" ++ v2_resolver ++ "'"));
     try std.testing.expectEqual(@as(i64, 0), try Count.of(&database, "SELECT COUNT(*) FROM known_resolvers WHERE address = '" ++ v2_resolver ++ "'"));
     try std.testing.expectEqual(@as(i64, 1), try Count.of(&database, "SELECT COUNT(*) FROM known_resolvers WHERE address = '0x2222222222222222222222222222222222222222'"));
