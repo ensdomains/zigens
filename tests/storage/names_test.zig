@@ -1996,6 +1996,37 @@ fn indexExists(database: *Database, name: []const u8) !bool {
     return try q.step();
 }
 
+fn showStatementTimeout(database: *Database) ![]u8 {
+    var q = try lib.storage.Query.init(database, "SHOW statement_timeout");
+    defer q.deinit();
+    try testing.expect(try q.step());
+    return (try q.getText(0)) orelse error.TestUnexpectedResult;
+}
+
+test "index rebuilds run without the statement timeout and put it back afterwards" {
+    const allocator = testing.allocator;
+    const database = try helpers.createTestDatabase(allocator);
+    defer helpers.destroyTestDatabase(allocator, database);
+    if (!database.isPostgres()) return;
+
+    // The production session carries DATABASE_STATEMENT_TIMEOUT; a hash index over
+    // names at mainnet size outlives it, and a cancelled build (57014) either leaves
+    // the index missing or, on the boot path, fails the start and loops.
+    try database.exec("SET statement_timeout = '7s'");
+    try database.dropSyncIndexes(true);
+
+    try database.createSyncIndexes();
+    const after_sync = try showStatementTimeout(database);
+    defer allocator.free(after_sync);
+    try testing.expectEqualStrings("7s", after_sync);
+    try testing.expect(try indexExists(database, "idx_names_parent_name"));
+
+    database.ensureCaughtUpIndexes();
+    const after_ensure = try showStatementTimeout(database);
+    defer allocator.free(after_ensure);
+    try testing.expectEqualStrings("7s", after_ensure);
+}
+
 test "loadSchemaFiles recreates a table missing from an existing database" {
     const allocator = testing.allocator;
     const database = try helpers.createTestDatabase(allocator);
@@ -2055,6 +2086,7 @@ test "a boot during a bulk sync does not rebuild the indexes the sync dropped" {
         "idx_names_name",
         "idx_names_label",
         "idx_names_parent_name",
+        "idx_names_is_normalized",
     };
     try database.dropSyncIndexes(true);
     for (dropped) |n| try testing.expect(!try indexExists(database, n));
