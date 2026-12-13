@@ -79,21 +79,15 @@ pub fn run(self: *Indexer) !Outcome {
     try collectV2Contracts(self);
     try db.exec("ANALYZE repair_v2_contracts");
     var outcome: Outcome = .{};
-    try db.exec(
-        \\INSERT INTO repair_affected
-        \\SELECT namehash FROM events WHERE protocol = 'v1' AND namehash IS NOT NULL
-        \\  AND contract_address IN (SELECT address FROM repair_v2_contracts)
-        \\UNION
-        \\SELECT namehash FROM names WHERE protocol = 'v1'
-        \\  AND (is_alias = 1 OR registry IN (SELECT address FROM repair_v2_contracts))
-    );
+    try perAddress(self, "repair_v2_contracts", "INSERT INTO repair_affected SELECT DISTINCT namehash FROM events WHERE protocol = 'v1' AND namehash IS NOT NULL AND contract_address = ? ON CONFLICT DO NOTHING");
+    try db.exec("INSERT INTO repair_affected SELECT namehash FROM names WHERE protocol = 'v1' AND (is_alias = 1 OR registry IN (SELECT address FROM repair_v2_contracts)) ON CONFLICT DO NOTHING");
     try db.exec("ANALYZE repair_affected");
     outcome.affected = try count(db, "SELECT COUNT(*) FROM repair_affected");
     outcome.v2_resolvers = try collectV2OnlyResolvers(self);
     try db.exec("ANALYZE repair_v2_resolvers");
     try db.exec("INSERT INTO repair_bad_contracts SELECT address FROM repair_v2_contracts UNION SELECT address FROM repair_v2_resolvers");
     try db.exec("ANALYZE repair_bad_contracts");
-    try db.exec("INSERT INTO repair_bad_events SELECT tx_hash, log_index FROM events WHERE protocol = 'v1' AND contract_address IN (SELECT address FROM repair_bad_contracts)");
+    try perAddress(self, "repair_bad_contracts", "INSERT INTO repair_bad_events SELECT tx_hash, log_index FROM events WHERE protocol = 'v1' AND contract_address = ?");
     try db.exec("ANALYZE repair_bad_events");
 
     if (outcome.affected == 0 and outcome.v2_resolvers == 0 and
@@ -113,7 +107,7 @@ pub fn run(self: *Indexer) !Outcome {
     var sets: MatchSets = .{};
     try sets.load(arena.allocator(), db);
 
-    try purge(db);
+    try purge(self);
     std.log.info("V1 contamination repair: V2 data purged, replaying V1 logs of the affected names", .{});
 
     outcome.replayed_logs = try replayAffected(self, &sets);
@@ -170,6 +164,29 @@ fn collectV2Contracts(self: *Indexer) !void {
     );
 }
 
+fn loadAddresses(a: std.mem.Allocator, db: *Database, comptime table: []const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var q = try Query.init(db, "SELECT address FROM " ++ table);
+    defer q.deinit();
+    while (try q.step()) try out.append(a, try a.dupe(u8, q.getTextSlice(0) orelse continue));
+    return out.toOwnedSlice(a);
+}
+
+/// Runs `sql` once per address in `table`, bound to its one `?`. Joined
+/// against the ~2,000-row address table, Postgres misestimates the match as
+/// nearly all of events and walks idx_events_namehash over 37M rows; an
+/// equality on contract_address always takes idx_events_contract_address.
+fn perAddress(self: *Indexer, comptime table: []const u8, comptime sql: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(self.allocator);
+    defer arena.deinit();
+    for (try loadAddresses(arena.allocator(), self.database, table)) |addr| {
+        var q = try Query.init(self.database, sql);
+        defer q.deinit();
+        try q.bindText(addr);
+        try q.exec();
+    }
+}
+
 fn insertAddress(db: *Database, comptime sql: []const u8, addr: Address) !void {
     var buf: [42]u8 = undefined;
     const hex = addr.toHexBuf(&buf);
@@ -190,9 +207,10 @@ fn collectV2OnlyResolvers(self: *Indexer) !u64 {
     const a = arena.allocator();
 
     var candidates = std.StringHashMap(bool).init(a);
-    {
-        var q = try Query.init(db, "SELECT data FROM events WHERE protocol = 'v1' AND event_type = 'ResolverUpdated' AND contract_address IN (SELECT address FROM repair_v2_contracts)");
+    for (try loadAddresses(a, db, "repair_v2_contracts")) |contract| {
+        var q = try Query.init(db, "SELECT data FROM events WHERE protocol = 'v1' AND event_type = 'ResolverUpdated' AND contract_address = ?");
         defer q.deinit();
+        try q.bindText(contract);
         while (try q.step()) {
             const addr = jsonAddress(q.getTextSlice(0) orelse continue, "resolver") orelse continue;
             if (std.mem.eql(u8, addr, "0x0000000000000000000000000000000000000000")) continue;
@@ -247,14 +265,15 @@ fn jsonAddress(data: []const u8, comptime key: []const u8) ?[]const u8 {
     return data[start .. start + 42];
 }
 
-fn purge(db: *Database) !void {
+fn purge(self: *Indexer) !void {
+    const db = self.database;
     try db.exec("DELETE FROM registrations WHERE protocol = 'v1' AND (transaction_hash, log_index) IN " ++ BAD_EVENT_KEYS);
     try db.exec("DELETE FROM registrations WHERE protocol = 'v1' AND namehash IN (SELECT namehash FROM repair_affected)");
     try db.exec("DELETE FROM event_attributions WHERE protocol = 'v1' AND (tx_hash, log_index) IN " ++ BAD_EVENT_KEYS);
     try db.exec("DELETE FROM name_history WHERE protocol = 'v1' AND (tx_hash, log_index) IN " ++ BAD_EVENT_KEYS);
     try db.exec("DELETE FROM token_observers WHERE protocol = 'v1' AND (transaction_hash, log_index) IN " ++ BAD_EVENT_KEYS);
     try db.exec("DELETE FROM approvals WHERE protocol = 'v1' AND registry IN (SELECT address FROM repair_v2_contracts)");
-    try db.exec("DELETE FROM events WHERE protocol = 'v1' AND contract_address IN (SELECT address FROM repair_bad_contracts)");
+    try perAddress(self, "repair_bad_contracts", "DELETE FROM events WHERE protocol = 'v1' AND contract_address = ?");
     inline for (V2_ONLY_TABLES) |t| try db.exec("DELETE FROM " ++ t ++ " WHERE protocol = 'v1'");
 
     try db.exec("DELETE FROM known_resolvers WHERE protocol = 'v1' AND address IN (SELECT address FROM repair_v2_resolvers)");
