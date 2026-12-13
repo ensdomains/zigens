@@ -893,7 +893,7 @@ const SYNC_CREATE_EXPRESSION_INDEXES_PG = [_][]const u8{
 /// builders run with the timeout lifted and put the previous value back after.
 /// Returns the value to restore; null when nothing was changed (SQLite, or the
 /// probe failed, in which case the builds simply run under the timeout).
-fn liftStatementTimeout(self: *Database) ?[]u8 {
+pub fn liftStatementTimeout(self: *Database) ?[]u8 {
     if (!self.isPostgres()) return null;
     var q = Query.init(self, "SHOW statement_timeout") catch return null;
     defer q.deinit();
@@ -907,7 +907,7 @@ fn liftStatementTimeout(self: *Database) ?[]u8 {
     return prev;
 }
 
-fn restoreStatementTimeout(self: *Database, prev: ?[]u8) void {
+pub fn restoreStatementTimeout(self: *Database, prev: ?[]u8) void {
     const value = prev orelse return;
     defer self.allocator.free(value);
     var buf: [96]u8 = undefined;
