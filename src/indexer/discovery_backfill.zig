@@ -215,6 +215,10 @@ pub fn searchAnchors(allocator: std.mem.Allocator, prober: anytype, addrs: []con
             } else if (probe.block > iv.lo) {
                 iv.lo = probe.block;
             }
+            // Code below a block with none (self-destructed and redeployed, or an
+            // inconsistent provider) inverts the interval; there is no single
+            // deployment block to find, so degrade to the floor like a failure.
+            if (iv.lo >= iv.hi) iv.state = .failed;
         }
     }
 
@@ -858,6 +862,24 @@ test "searchAnchors degrades a failed contract to the floor and handles a degene
     defer testing.allocator.free(same);
     try testing.expectEqual(@as(?u64, 200), same[0]);
     try testing.expectEqual(@as(?u64, 200), same[1]);
+}
+
+const GapProber = struct {
+    fn probe(_: GapProber, probes: []const rpc.Client.CodeProbe, out: []?bool) void {
+        for (probes, 0..) |p, i| out[i] = (p.block >= 1_000 and p.block < 400_000) or p.block >= 600_000;
+    }
+};
+
+test "searchAnchors survives code that disappears and comes back at the same address" {
+    // Self-destructed and redeployed (CREATE2), or an RPC answering one round
+    // inconsistently: a probe finds code below a probe that finds none, which
+    // used to invert the interval (lo > hi) and panic on `hi - lo` in the next
+    // round. The search must still terminate, and never anchor above a block
+    // that has code.
+    const addrs = [_]Address{testAddress(3)};
+    const anchors = try searchAnchors(testing.allocator, GapProber{}, &addrs, 100, 1_000_000);
+    defer testing.allocator.free(anchors);
+    try testing.expectEqual(@as(?u64, 100), anchors[0]);
 }
 
 test "searchAnchors resolves a contract deployed one block after the floor" {
