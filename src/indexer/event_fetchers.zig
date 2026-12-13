@@ -704,7 +704,7 @@ pub fn drainInitGapHeals(self: *Indexer, protocol: models.Protocol, client: *rpc
     // completed targets are gone, so both drain over successive cycles.
     const deadline = zsys.milliTimestamp() + HEAL_BUDGET_MS;
     drainHealTask(self, .resolver, protocol, client, retry_before, deadline);
-    drainHealTask(self, .subregistry, protocol, client, retry_before, deadline);
+    if (protocol == .v2) drainHealTask(self, .subregistry, protocol, client, retry_before, deadline);
 }
 
 fn drainHealTask(self: *Indexer, kind: discovery_backfill.Kind, protocol: models.Protocol, client: *rpc.Client, retry_before: i64, deadline_ms: i64) void {

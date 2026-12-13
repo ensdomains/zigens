@@ -15,6 +15,12 @@ pub const IndexerStatus = struct {
     /// restart mid-sync does not credit this run with the blocks earlier runs did.
     resume_block: u64,
     start_time: i64,
+    /// When current_block last advanced. The ETA is rated up to this moment, not
+    /// up to "now": blocks only land at checkpoints, so rating against a clock
+    /// that keeps running made the ETA climb between checkpoints and snap back
+    /// at each one. Set by advance(), which is the only writer of current_block
+    /// once the run is under way.
+    progress_time: i64 = 0,
     graphql_enabled: bool,
     api_enabled: bool,
     webhooks_enabled: bool,
@@ -30,22 +36,31 @@ pub const IndexerStatus = struct {
         return @min(progress, 100.0);
     }
 
+    pub fn advance(self: *IndexerStatus, block: u64, now: i64) void {
+        self.current_block = block;
+        self.progress_time = now;
+    }
+
     pub fn getETA(self: IndexerStatus) ?i64 {
         return self.etaAt(zsys.timestamp());
     }
 
+    /// Rate = seconds of this run up to the last checkpoint / blocks since the
+    /// resume point. Between checkpoints the projection counts down with the
+    /// clock and never climbs; a checkpoint re-rates it.
     pub fn etaAt(self: IndexerStatus, now: i64) ?i64 {
         if (self.indexing_complete) return null;
         if (self.current_block >= self.target_block) return null;
         if (self.current_block <= self.resume_block) return null;
 
-        const elapsed = now - self.start_time;
-        if (elapsed < ETA_MIN_ELAPSED_SECONDS) return null;
+        const sampled = self.progress_time - self.start_time;
+        if (sampled < ETA_MIN_ELAPSED_SECONDS) return null;
 
         const blocks_done = self.current_block - self.resume_block;
         const blocks_remaining = self.target_block - self.current_block;
-        const seconds_per_block = @as(f64, @floatFromInt(elapsed)) / @as(f64, @floatFromInt(blocks_done));
-        return @intFromFloat(seconds_per_block * @as(f64, @floatFromInt(blocks_remaining)));
+        const seconds_per_block = @as(f64, @floatFromInt(sampled)) / @as(f64, @floatFromInt(blocks_done));
+        const projected: i64 = @intFromFloat(seconds_per_block * @as(f64, @floatFromInt(blocks_remaining)));
+        return @max(projected - (now - self.progress_time), 0);
     }
 };
 
@@ -247,8 +262,8 @@ fn generateHTML(allocator: std.mem.Allocator, status: *IndexerStatus) ![]const u
         \\      const data = await res.json();
         \\      document.getElementById('progress').style.width = Math.min(data.progress, 100).toFixed(1) + '%';
         \\      document.getElementById('progress-text').textContent = Math.min(data.progress, 100).toFixed(1);
-        \\      document.getElementById('current-block').textContent = data.current_block.toLocaleString();
-        \\      document.getElementById('target-block').textContent = data.target_block.toLocaleString();
+        \\      document.getElementById('current-block').textContent = String(data.current_block);
+        \\      document.getElementById('target-block').textContent = String(data.target_block);
         \\      const etaRow = document.getElementById('eta-row');
         \\      const syncedRow = document.getElementById('synced-row');
         \\      if (data.indexing_complete || data.progress >= 100) {{
@@ -368,6 +383,7 @@ fn testStatus(start: u64, resumed_at: u64, current: u64, target: u64) IndexerSta
         .start_block = start,
         .resume_block = resumed_at,
         .start_time = 1_000,
+        .progress_time = 1_000 + 120,
         .graphql_enabled = true,
         .api_enabled = true,
         .webhooks_enabled = false,
@@ -384,15 +400,29 @@ test "progress spans the whole indexed range, not just this run" {
 
 test "eta rate counts only blocks indexed since the resume point" {
     const s = testStatus(3_327_417, 13_377_417, 13_427_417, 26_610_131);
-    const eta = s.etaAt(1_000 + 120).?;
+    const eta = s.etaAt(1_120).?;
     const expected: i64 = @intFromFloat(120.0 / 50_000.0 * @as(f64, @floatFromInt(26_610_131 - 13_427_417)));
     try std.testing.expectEqual(expected, eta);
 }
 
+test "eta counts down between checkpoints and never climbs" {
+    var s = testStatus(3_327_417, 13_377_417, 13_427_417, 26_610_131);
+    const at_checkpoint = s.etaAt(1_120).?;
+    try std.testing.expectEqual(at_checkpoint - 30, s.etaAt(1_150).?);
+    try std.testing.expectEqual(@as(i64, 0), s.etaAt(1_120 + at_checkpoint + 1).?);
+
+    // The next checkpoint re-rates from the new sample: 60 s more for 10k blocks.
+    s.advance(13_437_417, 1_180);
+    const expected: i64 = @intFromFloat(180.0 / 60_000.0 * @as(f64, @floatFromInt(26_610_131 - 13_437_417)));
+    try std.testing.expectEqual(expected, s.etaAt(1_180).?);
+}
+
 test "eta is withheld until the run has a usable sample" {
-    const s = testStatus(3_327_417, 13_377_417, 13_427_417, 26_610_131);
-    try std.testing.expectEqual(@as(?i64, null), s.etaAt(1_000 + ETA_MIN_ELAPSED_SECONDS - 1));
-    try std.testing.expect(s.etaAt(1_000 + ETA_MIN_ELAPSED_SECONDS) != null);
+    var s = testStatus(3_327_417, 13_377_417, 13_427_417, 26_610_131);
+    s.progress_time = 1_000 + ETA_MIN_ELAPSED_SECONDS - 1;
+    try std.testing.expectEqual(@as(?i64, null), s.etaAt(5_000));
+    s.progress_time = 1_000 + ETA_MIN_ELAPSED_SECONDS;
+    try std.testing.expect(s.etaAt(5_000) != null);
     try std.testing.expectEqual(@as(?i64, null), testStatus(0, 500, 500, 1_000).etaAt(5_000));
     var done = testStatus(0, 500, 1_000, 1_000);
     try std.testing.expectEqual(@as(?i64, null), done.etaAt(5_000));

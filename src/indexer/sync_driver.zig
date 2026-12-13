@@ -863,7 +863,7 @@ pub fn indexProtocol(self: *Indexer, protocol: models.Protocol, client: *rpc.Cli
 
         // Update status if tracking is enabled
         if (self.indexer_status) |status| {
-            status.current_block = to_block;
+            status.advance(to_block, zsys.timestamp());
         }
 
         self.blocks_since_checkpoint += (to_block - from_block + 1);
@@ -901,6 +901,22 @@ pub fn indexProtocol(self: *Indexer, protocol: models.Protocol, client: *rpc.Cli
     std.log.info("Synced {s} to block {d}", .{ protocol.toString(), target_block });
 }
 
+pub const RangePhases = struct { v1: bool, v2: bool };
+
+/// Which protocol's contracts a batch indexes. Each pass sees only its own
+/// protocol's contracts: a V1 pass never fetches V2 contracts and a V2 pass
+/// never fetches V1 ones, whatever the block range. Before this the V2 phases
+/// were gated on the block number alone, so the V1-only indexer ran the V2
+/// ETHRegistry, subregistry and transfer phases past v2_deployment_block and
+/// stored their events and state under protocol 'v1' (mainnet V1, 2026-12-13:
+/// ~930k LabelReserved upserts zeroed the owner of ~885k .eth names).
+pub fn rangePhases(protocol: models.Protocol, v1_start: u64, v1_end: u64, v2_deployment: u64, from_block: u64, to_block: u64) RangePhases {
+    return .{
+        .v1 = protocol == .v1 and v1_start > 0 and to_block >= v1_start and (v1_end == 0 or from_block <= v1_end),
+        .v2 = protocol == .v2 and v2_deployment > 0 and to_block >= v2_deployment,
+    };
+}
+
 pub fn indexBlockRange(self: *Indexer, protocol: models.Protocol, client: *rpc.Client, from_block: u64, to_block: u64) !void {
     // Per-batch namehash→name read cache: clear each batch to pick up name patches.
     {
@@ -923,11 +939,8 @@ pub fn indexBlockRange(self: *Indexer, protocol: models.Protocol, client: *rpc.C
     // (mainnet), else the V1 deployment block. It ends at the explicit per-network
     // v1_end_block (0 = no sunset) — never at a code constant, so V1 activity
     // after a V2 launch keeps indexing until a real cutover is configured.
-    const v2_deployment = self.config.v2_contracts.v2_deployment_block;
-    const v1_start = self.v1EraStart();
-    const v1_end = v1_contracts.v1_end_block;
-    const should_index_v1 = (v1_start > 0) and (to_block >= v1_start) and
-        (v1_end == 0 or from_block <= v1_end);
+    const phases = rangePhases(protocol, self.v1EraStart(), v1_contracts.v1_end_block, self.config.v2_contracts.v2_deployment_block, from_block, to_block);
+    const should_index_v1 = phases.v1;
 
     if (should_index_v1) {
         // EFFICIENT: Index all V1 events together per chunk (Registry, Name Wrapper, Base Registrar, Reverse Registrar)
@@ -936,8 +949,7 @@ pub fn indexBlockRange(self: *Indexer, protocol: models.Protocol, client: *rpc.C
     }
 
     // === V2 EVENTS (ENS V2) ===
-    // Only index V2 events if V2 is deployed and the block range includes deployment block or later
-    const should_index_v2 = (v2_deployment > 0) and (to_block >= v2_deployment);
+    const should_index_v2 = phases.v2;
 
     // Events-only write buffering for the V2 passes (and the resolver-record
     // pass below), mirroring the V1 bulk path's tradeoff: V2 handlers never
@@ -1015,13 +1027,9 @@ pub fn indexBlockRange(self: *Indexer, protocol: models.Protocol, client: *rpc.C
     // mainnet indexed ZERO resolver records (text/addr/contenthash/...) — the
     // 2026-06-06 readiness-review disqualifier. Discovery comes from V1
     // NewResolver / V2 ResolverUpdated registering known_resolvers, so this
-    // single pass serves both protocols. The V1 leg additionally requires
-    // protocol == .v1: on mainnet the combined indexer's .v2 pass also sees
-    // should_index_v1 = true, and without the protocol check it would crawl
-    // V1-era ranges under protocol = 'v2' — correct today only because V2
-    // resolver discovery finds nothing there, and one stray v2
-    // known_resolvers row would flip it to indexing V1 logs as 'v2'.
-    if ((should_index_v1 and protocol == .v1) or should_index_v2) {
+    // single pass serves both protocols; rangePhases scopes each leg to its own
+    // protocol's pass.
+    if (should_index_v1 or should_index_v2) {
         try self.indexResolverEvents(protocol, client, from_block, to_block);
     }
 
