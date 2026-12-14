@@ -196,27 +196,24 @@ fn sepoliaAddresses() ContractAddresses {
         .wrapped_eth_registrar_controller = Address.fromHex("0xFED6a969AaA60E4961FCD3EBF1A2e8913ac65B72") catch unreachable,
         .wrapped_eth_registrar_controller_alt = Address.fromHex("0x4477cAc137F3353Ca35060E01E5aEb777a1Ca01B") catch unreachable,
 
-        // V2 Sepolia Contracts (ENSv2 deployment)
-        .root_registry = Address.fromHex("0xb458d6a3a77919449d03e7a6903c26827c1ec43f") catch unreachable,
-        .eth_renewer_v1 = Address.fromHex("0xf2ece44980778966b8a0fccb3a9e339440f6e045") catch unreachable,
-        .eth_label_store = Address.fromHex("0xed8246ff02203a4d4cb262bd78beaa7408a57cae") catch unreachable,
-        .eth_registry = Address.fromHex("0xd4ebcbbdf463c9c45784603db0ddd499bc44a8b4") catch unreachable,
-        .eth_registrar_v2 = Address.fromHex("0xf633e7fc17e2bbe0d0965d18ec1821dcb754a3d3") catch unreachable,
+        // V2 Sepolia Contracts (2026-12-07, ensdomains/contracts-v2#511)
+        .root_registry = Address.fromHex("0x256e2630f8d137066320be9c5cd8fa9766e428f0") catch unreachable,
+        .eth_renewer_v1 = Address.fromHex("0x1deb5c9fbaeeaf507a812c955c62f456f439561c") catch unreachable,
+        .eth_label_store = Address.fromHex("0xe27be035df66c5b480f518b583a80b154a6d70a8") catch unreachable,
+        .eth_registry = Address.fromHex("0x8883ad83d864b980e4e59616064435a3e4e13da0") catch unreachable,
+        .eth_registrar_v2 = Address.fromHex("0xcb652d346b20cddeccae9083bcf4b3a0a7999e4c") catch unreachable,
         .eth_reverse_registrar = Address.fromHex("0x0000000000000000000000000000000000000000") catch unreachable, // TBD
-        .batch_registrar = Address.fromHex("0x4a4c8b7cdab6b19dc2cdb417cdb53a2ccbaf5322") catch unreachable,
+        .batch_registrar = Address.fromHex("0xd8b9a9238df9b3624089dec79ddd2ebe43f668b9") catch unreachable,
         .premigration_registrar = Address.fromHex("0x0000000000000000000000000000000000000000") catch unreachable,
 
         // Migration Contracts (V1→V2, Sepolia deployment)
-        .migration_helper = Address.fromHex("0xa8f86ee5cdd28703bd876f3a8c10b1de70f36899") catch unreachable,
-        .locked_migration_controller = Address.fromHex("0x6029a063d69b09d23c52a754a90e4fe43adac3a8") catch unreachable,
-        .unlocked_migration_controller = Address.fromHex("0x2a35b94df22cc7354570be2284655e2cdc0e64a2") catch unreachable,
+        .migration_helper = Address.fromHex("0x20abfac81b953bf291422e167bd30de978c9a0af") catch unreachable,
+        .locked_migration_controller = Address.fromHex("0x9d922711a70a824c56aeebf23cee08b016779d7f") catch unreachable,
+        .unlocked_migration_controller = Address.fromHex("0x2ef97622168416501795149d14ca7c7ae9f5bd47") catch unreachable,
 
-        // Deployment blocks (verified on-chain via eth_getCode bisection)
-        // Both sides start at this deployment: the V1 contracts above are the
-        // long-lived canonical Sepolia ones, but only V1 state from this
-        // deployment onwards is relevant to the V2 migration fixtures.
+        // Preserve V1 history across V2 redeploys. LabelStore was deployed first.
         .v1_deployment_block = 11820289,
-        .v2_deployment_block = 11820289,
+        .v2_deployment_block = 12287093,
 
         // Historical markers (not applicable for testnets)
         .temp_registrar_start_block = 0,
