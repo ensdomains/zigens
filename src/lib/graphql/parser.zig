@@ -367,6 +367,7 @@ pub const Field = struct {
     pos: usize = 0, // Byte offset of the field's first token in the source (alias when aliased)
     /// `... on T { … }`: `name` holds the type condition, `selections` the body.
     inline_fragment: bool = false,
+    type_condition: ?[]const u8 = null,
 
     pub fn deinit(self: *Field, allocator: std.mem.Allocator) void {
         for (self.arguments) |*arg| {
@@ -1580,9 +1581,6 @@ pub const Executor = struct {
             }
 
             if (field.inline_fragment or field.fragment_spread != null) {
-                // Schema validation has already checked that the type condition
-                // is the enclosing type (the schema has no interfaces or unions),
-                // so the fragment's fields always apply here.
                 const frag_selections = if (field.fragment_spread) |frag_name|
                     (self.getFragment(frag_name) orelse {
                         std.log.warn("Unknown fragment: {s}", .{frag_name});
@@ -1592,6 +1590,10 @@ pub const Executor = struct {
                     field.selections;
                 const frag_fields = try self.expandSelections(frag_selections);
                 defer self.allocator.free(frag_fields);
+                const condition = if (field.fragment_spread) |frag_name| self.getFragment(frag_name).?.type_condition else field.name;
+                for (frag_fields) |*child| {
+                    if (child.type_condition == null) child.type_condition = condition;
+                }
                 expanded.appendSlice(self.allocator, frag_fields) catch |err| {
                     self.freeExpandedFieldContents(frag_fields);
                     return err;

@@ -128,18 +128,7 @@ pub fn handleV1NewOwner(self: *Indexer, protocol: models.Protocol, log: rpc.Log)
     var owner_buf: [42]u8 = undefined;
     const owner_hex = owner.toHexBuf(&owner_buf);
 
-    // Compute the subdomain namehash: keccak256(parent_node + labelhash)
-    var subdomain_input: [64]u8 = undefined;
-    @memcpy(subdomain_input[0..32], &parent_node.bytes);
-    @memcpy(subdomain_input[32..64], &labelhash.bytes);
-
-    const Keccak256 = std.crypto.hash.sha3.Keccak256;
-    var subdomain_namehash_bytes: [32]u8 = undefined;
-    Keccak256.hash(&subdomain_input, &subdomain_namehash_bytes, .{});
-
-    var subdomain_namehash: Hash = undefined;
-    @memcpy(&subdomain_namehash.bytes, &subdomain_namehash_bytes);
-
+    const subdomain_namehash = v1_names.childFromLabelhash(parent_node, labelhash);
     var subdomain_buf: [66]u8 = undefined;
     const subdomain_hex = subdomain_namehash.toHexBuf(&subdomain_buf);
 
@@ -221,7 +210,7 @@ pub fn handleV1NewOwner(self: *Indexer, protocol: models.Protocol, log: rpc.Log)
         }
 
         var hash_result: [32]u8 = undefined;
-        Keccak256.hash(&lower_addr, &hash_result, .{});
+        std.crypto.hash.sha3.Keccak256.hash(&lower_addr, &hash_result, .{});
 
         if (std.mem.eql(u8, &hash_result, &labelhash.bytes)) {
             resolved_label = try self.allocator.dupe(u8, &lower_addr);
@@ -957,7 +946,7 @@ pub fn handleV1ERC721Transfer(self: *Indexer, protocol: models.Protocol, log: rp
     });
 
     const ev_type: models.EventType = if (migration_kind != .none) .name_migrated else .transfer;
-    try utils.emitEvent(self, protocol, log, ev_type, null, null, event_data);
+    try utils.emitEvent(self, protocol, log, ev_type, null, v1_names.childFromLabelhash(self.root_node, log.topics[3]), event_data);
 }
 
 /// Handle V1 Base Registrar NameRegistered event
@@ -1300,7 +1289,7 @@ pub fn handleV1BaseRegistrarNameRenewed(self: *Indexer, protocol: models.Protoco
         expires,
     });
 
-    try utils.emitEvent(self, protocol, log, .name_renewed, null, null, event_data);
+    try utils.emitEvent(self, protocol, log, .name_renewed, null, v1_names.childFromLabelhash(self.root_node, log.topics[1]), event_data);
 }
 
 /// Handle V1 Base Registrar ControllerAdded event

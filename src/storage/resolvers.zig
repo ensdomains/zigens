@@ -647,7 +647,7 @@ pub fn getTextRecordKeysForPairs(db: *Database, resolvers_list: []const Address,
 
         var sql: std.ArrayList(u8) = .empty;
         defer sql.deinit(db.allocator);
-        try sql.appendSlice(db.allocator, "SELECT DISTINCT resolver, namehash, key FROM resolver_texts WHERE (resolver, namehash) IN (");
+        try sql.appendSlice(db.allocator, "SELECT DISTINCT resolver, namehash, CASE WHEN key LIKE 'hashed:0x0x%' THEN value ELSE key END AS key FROM resolver_texts WHERE (resolver, namehash) IN (");
         for (0..n) |i| {
             if (i > 0) try sql.appendSlice(db.allocator, ", ");
             try sql.appendSlice(db.allocator, "(?, ?)");
@@ -1137,7 +1137,7 @@ pub fn getResolverAliasesForResolvers(db: *Database, resolvers_list: []const Add
 
 pub fn getTextRecordKeys(db: *Database, resolver: Address, namehash: Hash) ![][]u8 {
     const sql =
-        \\SELECT DISTINCT key FROM resolver_texts
+        \\SELECT DISTINCT CASE WHEN key LIKE 'hashed:0x0x%' THEN value ELSE key END AS key FROM resolver_texts
         \\WHERE resolver = ? AND namehash = ?
         \\ORDER BY key
     ;

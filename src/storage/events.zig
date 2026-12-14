@@ -482,6 +482,7 @@ fn eventSource(filter: EventFilterOptions) []const u8 {
 
 /// Event filter options for flexible querying
 pub const EventFilterOptions = struct {
+    history: ?enum { domain, registration, resolver } = null,
     event_type: ?[]const u8 = null,
     event_types: ?[]const []const u8 = null,
     event_type_not: ?[]const u8 = null,
@@ -544,6 +545,25 @@ fn appendEventScalarConditions(
     conditions: *std.ArrayList([]const u8),
     allocated_clauses: *std.ArrayList([]const u8),
 ) !void {
+    if (filter.history) |history| {
+        const key = switch (history) {
+            .domain, .registration => "tokenId",
+            .resolver => "isAuthorised",
+        };
+        const marker = try db.dialect().jsonExtract(db.allocator, "data", key, null);
+        defer db.allocator.free(marker);
+        const clause = switch (history) {
+            .domain => blk: {
+                const node = try db.dialect().jsonExtract(db.allocator, "data", "node", null);
+                defer db.allocator.free(node);
+                break :blk try std.fmt.allocPrint(db.allocator, "(event_type IN ('RegistryTransfer','NameWrapped','NameUnwrapped','FusesSet','ExpiryUpdated') OR (event_type = 'Transfer' AND {s} IS NULL) OR (event_type = 'ResolverUpdate' AND {s} IS NOT NULL))", .{ marker, node });
+            },
+            .registration => try std.fmt.allocPrint(db.allocator, "(event_type IN ('NameRegistered','NameRenewed','NameMigrated') OR (event_type = 'Transfer' AND {s} IS NOT NULL))", .{marker}),
+            .resolver => try std.fmt.allocPrint(db.allocator, "(event_type IN ('TextChanged','AddressChanged','ContenthashChanged','NameChanged','ABIChanged','PubkeyChanged','InterfaceChanged','VersionChanged') OR (event_type = 'ResolverUpdate' AND {s} IS NOT NULL))", .{marker}),
+        };
+        try allocated_clauses.append(db.allocator, clause);
+        try conditions.append(db.allocator, clause);
+    }
     if (filter.protocol != null) try conditions.append(db.allocator, "protocol = ?");
     if (filter.event_type != null) try conditions.append(db.allocator, "event_type = ?");
     if (filter.event_type_not != null) try conditions.append(db.allocator, "event_type != ?");

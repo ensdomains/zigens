@@ -36,6 +36,7 @@ fn resolveDomainId(allocator: std.mem.Allocator, id: []const u8) !Hash {
 
 pub fn mapDomainOrderBy(order_by: ?[]const u8) db.NameSortField {
     const field_name = order_by orelse return .created_at;
+    if (std.mem.eql(u8, field_name, "labelName")) return .label;
     if (std.mem.eql(u8, field_name, "name")) return .name;
     if (std.mem.eql(u8, field_name, "createdAt")) return .created_at;
     // Grace-inclusive, matching the expiryDate value and expiryDate_* filters —
@@ -54,6 +55,7 @@ pub fn mapDomainOrderBy(order_by: ?[]const u8) db.NameSortField {
 /// centralises both the slot layout AND the parsing so they stay in sync by
 /// construction.
 const ParsedDomainFilter = struct {
+    subgraph: @import("../../storage/names_filter.zig").SubgraphFilter = .{},
     token_id: ?[]const u8 = null,
     canonical_id: ?[]const u8 = null,
     registry: ?Address = null,
@@ -155,6 +157,26 @@ fn listValueCount(filter: ParsedDomainFilter) usize {
     return count;
 }
 
+fn timestampValue(value: parser.Value) !?i64 {
+    return switch (value) {
+        .int => value.int,
+        .string => try std.fmt.parseInt(i64, value.string, 10),
+        .null_value => null,
+        else => error.InvalidTimestamp,
+    };
+}
+
+pub fn hasSubdomainFilters(field: *const parser.Field) bool {
+    return common.getObjectArg(field, "where") != null or parser.getStringArg(field, "orderBy", null) != null or parser.getStringArg(field, "orderDirection", null) != null;
+}
+
+pub fn filteredSubdomains(database: *db.Database, allocator: std.mem.Allocator, field: *const parser.Field, parent: Hash, skip: u32, first: u32) ![]models.Name {
+    var parsed = try parseDomainWhere(field, allocator);
+    defer parsed.deinit(allocator);
+    parsed.subgraph.parent = parent;
+    return database.getFilteredNames(try toNameFilters(&parsed, allocator), skip, first, common.parseOrderDirection(field, db.OrderDir, .desc), mapDomainOrderBy(parser.getStringArg(field, "orderBy", null)));
+}
+
 /// Parse a DomainFilter argument list — the top-level `where:` object or a nested
 /// `and`/`or` element — into a `ParsedDomainFilter`. Recursive for the boolean groups.
 fn parseWhereArgs(where_args: []const parser.Argument, allocator: std.mem.Allocator) anyerror!ParsedDomainFilter {
@@ -220,6 +242,30 @@ fn parseWhereArgs(where_args: []const parser.Argument, allocator: std.mem.Alloca
             continue;
         }
 
+        if (std.mem.eql(u8, a.name, "parent_not") and a.value == .string) out.subgraph.parent_not = try Hash.fromHex(a.value.string);
+        if (std.mem.eql(u8, a.name, "labelhash") and a.value == .string) out.subgraph.labelhash = try Hash.fromHex(a.value.string);
+        _ = try common.matchAddressArg(a, "registrant", &out.subgraph.registrant);
+        _ = try common.matchAddressArg(a, "registrant_not", &out.subgraph.registrant_not);
+        _ = try common.matchAddressArg(a, "wrappedOwner", &out.subgraph.wrappedOwner);
+        _ = try common.matchAddressArg(a, "resolver_not", &out.subgraph.resolver_not);
+        _ = common.matchStringArg(a, "name_gt", &out.subgraph.name_gt);
+        _ = common.matchStringArg(a, "name_lt", &out.subgraph.name_lt);
+        _ = common.matchStringArg(a, "labelName_gt", &out.subgraph.labelName_gt);
+        _ = common.matchStringArg(a, "labelName_lt", &out.subgraph.labelName_lt);
+        if (std.mem.eql(u8, a.name, "id_gt") and a.value == .string) out.subgraph.id_gt = try Hash.fromHex(a.value.string);
+        if (std.mem.eql(u8, a.name, "id_lt") and a.value == .string) out.subgraph.id_lt = try Hash.fromHex(a.value.string);
+        if (a.value == .null_value) {
+            if (std.mem.eql(u8, a.name, "labelName_not")) out.subgraph.known_label = true;
+            if (std.mem.eql(u8, a.name, "registrant_not")) out.subgraph.has_registrant = true;
+            if (std.mem.eql(u8, a.name, "resolver_not")) out.subgraph.has_resolver = true;
+            if (std.mem.eql(u8, a.name, "expiryDate")) out.subgraph.no_expiry = true;
+        }
+        inline for (.{ "createdAt_gt", "createdAt_gte", "createdAt_lt", "createdAt_lte", "expiryDate" }) |key| {
+            if (std.mem.eql(u8, a.name, key)) @field(out.subgraph, key) = try timestampValue(a.value);
+        }
+        inline for (.{ "gt", "gte", "lt", "lte" }) |op| {
+            if (std.mem.eql(u8, a.name, "expiryDate_" ++ op)) @field(out, "expiry_date_" ++ op) = try timestampValue(a.value);
+        }
         _ = common.matchStringArg(a, "name", &out.name) or
             common.matchStringArg(a, "name_not", &out.name_not) or
             common.matchStringArg(a, "name_contains", &out.name_contains) or
@@ -252,12 +298,6 @@ fn parseWhereArgs(where_args: []const parser.Argument, allocator: std.mem.Alloca
             common.matchIntArg(a, "expiry_gte", &out.expiry_gte) or
             common.matchIntArg(a, "expiry_lt", &out.expiry_lt) or
             common.matchIntArg(a, "expiry_lte", &out.expiry_lte) or
-            // Subgraph-parity: expiryDate_* compares the grace-inclusive value
-            // (effectiveDomainExpiry semantics), unlike the bare expiry_* slots.
-            common.matchIntArg(a, "expiryDate_gt", &out.expiry_date_gt) or
-            common.matchIntArg(a, "expiryDate_gte", &out.expiry_date_gte) or
-            common.matchIntArg(a, "expiryDate_lt", &out.expiry_date_lt) or
-            common.matchIntArg(a, "expiryDate_lte", &out.expiry_date_lte) or
             common.matchBoolArg(a, "isMigrated", &out.migrated) or
             common.matchBoolArg(a, "includeUnreachable", &out.include_unreachable) or
             common.matchBoolArg(a, "isNormalized", &out.is_normalized) or
@@ -280,6 +320,7 @@ fn normalizeU256Id(allocator: std.mem.Allocator, raw: []const u8) ![]const u8 {
 
 fn toNameFilters(p: *const ParsedDomainFilter, allocator: std.mem.Allocator) anyerror!db.NameFilters {
     return db.NameFilters{
+        .subgraph = p.subgraph,
         .token_id = if (p.token_id) |v| try normalizeU256Id(allocator, v) else null,
         .canonical_id = if (p.canonical_id) |v| try normalizeU256Id(allocator, v) else null,
         .registry = p.registry,
@@ -533,6 +574,7 @@ fn prefetchDomainNestedFields(database: *db.Database, allocator: std.mem.Allocat
     }
     for (selections) |*sel| {
         if (std.mem.eql(u8, sel.name, "subdomains")) {
+            if (hasSubdomainFilters(sel)) continue;
             const pg = common.parsePagination(sel, common.NESTED_DEFAULT_FIRST) catch continue;
             prefetchSubdomainPages(database, allocator, lc, page, pg.skip, pg.first, sel.selections);
         } else if (std.mem.eql(u8, sel.name, "subdomainConnection")) {
@@ -762,82 +804,9 @@ pub fn resolveDomains(ctx: parser.ExecutionContext, field: *const parser.Field) 
     var parsed = try parseDomainWhere(field, allocator);
     defer parsed.deinit(allocator);
     const filter_name = parsed.name;
-    const filter_name_in = parsed.name_in;
-    const filter_name_not = parsed.name_not;
-    const filter_name_not_in = parsed.name_not_in;
-    const filter_name_contains = parsed.name_contains;
-    const filter_name_contains_nocase = parsed.name_contains_nocase;
-    const filter_name_not_contains = parsed.name_not_contains;
-    const filter_name_starts_with = parsed.name_starts_with;
-    const filter_name_starts_with_nocase = parsed.name_starts_with_nocase;
-    const filter_name_ends_with = parsed.name_ends_with;
-    const filter_name_ends_with_nocase = parsed.name_ends_with_nocase;
-    const filter_label_name = parsed.label_name;
-    const filter_label_name_not = parsed.label_name_not;
-    const filter_label_name_in = parsed.label_name_in;
-    const filter_label_name_not_in = parsed.label_name_not_in;
-    const filter_label_name_contains = parsed.label_name_contains;
-    const filter_label_name_contains_nocase = parsed.label_name_contains_nocase;
-    const filter_label_name_not_contains = parsed.label_name_not_contains;
-    const filter_label_name_starts_with = parsed.label_name_starts_with;
-    const filter_label_name_starts_with_nocase = parsed.label_name_starts_with_nocase;
-    const filter_label_name_ends_with = parsed.label_name_ends_with;
-    const filter_label_name_ends_with_nocase = parsed.label_name_ends_with_nocase;
-    const filter_owner = parsed.owner;
-    const filter_owner_in = parsed.owner_in;
-    const filter_owner_not = parsed.owner_not;
-    const filter_owner_not_in = parsed.owner_not_in;
-    const filter_resolved_address = parsed.resolved_address;
-    const filter_resolver = parsed.resolver;
-    const filter_has_subdomains = parsed.has_subdomains;
-    const filter_subdomain_count_gt = parsed.subdomain_count_gt;
-    const filter_subdomain_count_lt = parsed.subdomain_count_lt;
-    const filter_expiry_gt = parsed.expiry_gt;
-    const filter_expiry_gte = parsed.expiry_gte;
-    const filter_expiry_lt = parsed.expiry_lt;
-    const filter_expiry_lte = parsed.expiry_lte;
-    const filter_expiry_date_gt = parsed.expiry_date_gt;
-    const filter_expiry_date_gte = parsed.expiry_date_gte;
-    const filter_expiry_date_lt = parsed.expiry_date_lt;
-    const filter_expiry_date_lte = parsed.expiry_date_lte;
-    const filter_migrated = parsed.migrated;
-
     const include_unreachable = parsed.include_unreachable orelse false;
     const include_unnormalized = parsed.include_unnormalized orelse false;
-
-    const order_by = parser.getStringArg(field, "orderBy", null);
-    const order_dir_parsed = common.parseOrderDirection(field, db.OrderDir, .desc);
-
-    // Get names from database
-    // Optimization: if ONLY name filter is set (no other filters), use direct namehash lookup (O(1))
-    // If additional filters are present, fall through to getFilteredNames so all filters apply correctly
-    const no_label_filters = filter_label_name == null and filter_label_name_not == null and
-        filter_label_name_in == null and filter_label_name_not_in == null and
-        filter_label_name_contains == null and filter_label_name_contains_nocase == null and
-        filter_label_name_not_contains == null and
-        filter_label_name_starts_with == null and filter_label_name_starts_with_nocase == null and
-        filter_label_name_ends_with == null and filter_label_name_ends_with_nocase == null;
-
-    const only_name_filter = filter_name != null and
-        parsed.token_id == null and parsed.canonical_id == null and parsed.registry == null and
-        filter_name_not == null and filter_name_not_in == null and
-        filter_owner == null and filter_owner_in == null and
-        filter_owner_not == null and filter_owner_not_in == null and
-        filter_name_contains == null and filter_name_contains_nocase == null and
-        filter_name_not_contains == null and
-        filter_name_starts_with == null and filter_name_starts_with_nocase == null and
-        filter_name_ends_with == null and filter_name_ends_with_nocase == null and
-        no_label_filters and
-        filter_resolved_address == null and filter_resolver == null and
-        filter_has_subdomains == null and
-        filter_subdomain_count_gt == null and filter_subdomain_count_lt == null and
-        filter_expiry_gt == null and filter_expiry_gte == null and
-        filter_expiry_lt == null and filter_expiry_lte == null and
-        filter_expiry_date_gt == null and filter_expiry_date_gte == null and
-        filter_expiry_date_lt == null and filter_expiry_date_lte == null and
-        filter_migrated == null and
-        parsed.and_filters == null and parsed.or_filters == null;
-
+    const only_name_filter = filter_name != null and std.meta.eql(parsed, ParsedDomainFilter{ .name = filter_name });
     if (only_name_filter) {
         const exact_name = filter_name.?;
         const nh = try namehash(allocator, exact_name);
@@ -890,88 +859,12 @@ pub fn resolveDomains(ctx: parser.ExecutionContext, field: *const parser.Field) 
         return .{ .json = try allocator.dupe(u8, "[]") };
     }
 
-    // Check if any filters are set
-    const has_filters = parsed.token_id != null or parsed.canonical_id != null or parsed.registry != null or
-        filter_name != null or filter_name_in != null or
-        filter_name_not != null or filter_name_not_in != null or
-        filter_name_contains != null or filter_name_contains_nocase != null or
-        filter_name_not_contains != null or
-        filter_name_starts_with != null or filter_name_starts_with_nocase != null or
-        filter_name_ends_with != null or filter_name_ends_with_nocase != null or
-        !no_label_filters or
-        filter_owner != null or filter_owner_in != null or
-        filter_owner_not != null or filter_owner_not_in != null or
-        filter_resolved_address != null or filter_resolver != null or filter_has_subdomains != null or
-        filter_subdomain_count_gt != null or filter_subdomain_count_lt != null or
-        filter_expiry_gt != null or filter_expiry_gte != null or
-        filter_expiry_lt != null or filter_expiry_lte != null or
-        filter_expiry_date_gt != null or filter_expiry_date_gte != null or
-        filter_expiry_date_lt != null or filter_expiry_date_lte != null or
-        filter_migrated != null or include_unreachable or
-        include_unnormalized or parsed.is_normalized != null or
-        parsed.and_filters != null or parsed.or_filters != null;
-
-    // All filters pushed to DB - no need to over-fetch
-    const fetch_limit: u32 = first;
-
-    // Map GraphQL orderBy to SQL sort field
-    const sort_field = mapDomainOrderBy(order_by);
-    const order_dir = order_dir_parsed;
-
-    // Use filtered query with all filters pushed to DB
-    const names = if (has_filters)
-        try database.getFilteredNames(.{
-            .token_id = if (parsed.token_id) |v| try normalizeU256Id(allocator, v) else null,
-            .canonical_id = if (parsed.canonical_id) |v| try normalizeU256Id(allocator, v) else null,
-            .registry = parsed.registry,
-            .owner = filter_owner,
-            .owner_in = filter_owner_in,
-            .owner_not = filter_owner_not,
-            .owner_not_in = filter_owner_not_in,
-            .name = filter_name,
-            .name_in = filter_name_in,
-            .name_not = filter_name_not,
-            .name_not_in = filter_name_not_in,
-            .name_contains = filter_name_contains,
-            .name_contains_nocase = filter_name_contains_nocase,
-            .name_not_contains = filter_name_not_contains,
-            .name_starts_with = filter_name_starts_with,
-            .name_starts_with_nocase = filter_name_starts_with_nocase,
-            .name_ends_with = filter_name_ends_with,
-            .name_ends_with_nocase = filter_name_ends_with_nocase,
-            .label_name = filter_label_name,
-            .label_name_not = filter_label_name_not,
-            .label_name_in = filter_label_name_in,
-            .label_name_not_in = filter_label_name_not_in,
-            .label_name_contains = filter_label_name_contains,
-            .label_name_contains_nocase = filter_label_name_contains_nocase,
-            .label_name_not_contains = filter_label_name_not_contains,
-            .label_name_starts_with = filter_label_name_starts_with,
-            .label_name_starts_with_nocase = filter_label_name_starts_with_nocase,
-            .label_name_ends_with = filter_label_name_ends_with,
-            .label_name_ends_with_nocase = filter_label_name_ends_with_nocase,
-            .expiry_gt = filter_expiry_gt,
-            .expiry_gte = filter_expiry_gte,
-            .expiry_lt = filter_expiry_lt,
-            .expiry_lte = filter_expiry_lte,
-            .expiry_date_gt = filter_expiry_date_gt,
-            .expiry_date_gte = filter_expiry_date_gte,
-            .expiry_date_lt = filter_expiry_date_lt,
-            .expiry_date_lte = filter_expiry_date_lte,
-            .resolved_address = filter_resolved_address,
-            .resolver = filter_resolver,
-            .migrated = filter_migrated,
-            .has_subdomains = filter_has_subdomains,
-            .subdomain_count_gt = filter_subdomain_count_gt,
-            .subdomain_count_lt = filter_subdomain_count_lt,
-            .include_unreachable = include_unreachable,
-            .include_unnormalized = include_unnormalized,
-            .is_normalized = parsed.is_normalized,
-            .and_group = try mapFilterGroup(parsed.and_filters, allocator),
-            .or_group = try mapFilterGroup(parsed.or_filters, allocator),
-        }, @intCast(skip), fetch_limit, order_dir, sort_field)
+    const sort_field = mapDomainOrderBy(parser.getStringArg(field, "orderBy", null));
+    const order_dir = common.parseOrderDirection(field, db.OrderDir, .desc);
+    const names = if (common.getObjectArg(field, "where") != null)
+        try database.getFilteredNames(try toNameFilters(&parsed, allocator), skip, first, order_dir, sort_field)
     else
-        try database.getAllNamesWithOrder(null, @intCast(skip), fetch_limit, order_dir, sort_field);
+        try database.getAllNamesWithOrder(null, skip, first, order_dir, sort_field);
     defer {
         for (names) |*name| {
             name.deinit(database.allocator);
@@ -1014,6 +907,7 @@ fn sortFieldChar(f: db.NameSortField) u8 {
     return switch (f) {
         .created_at => 'c',
         .name => 'n',
+        .label => 'l',
         .expiry => 'e',
         .expiry_effective => 'x',
         .registered_at => 'r',
@@ -1043,126 +937,7 @@ pub fn resolveDomainConnection(ctx: parser.ExecutionContext, field: *const parse
     // Parse `where` filter via the shared helper.
     var parsed = try parseDomainWhere(field, allocator);
     defer parsed.deinit(allocator);
-    const filter_owner = parsed.owner;
-    const filter_owner_in = parsed.owner_in;
-    const filter_owner_not = parsed.owner_not;
-    const filter_owner_not_in = parsed.owner_not_in;
-    const filter_name = parsed.name;
-    const filter_name_in = parsed.name_in;
-    const filter_name_not = parsed.name_not;
-    const filter_name_not_in = parsed.name_not_in;
-    const filter_name_contains = parsed.name_contains;
-    const filter_name_contains_nocase = parsed.name_contains_nocase;
-    const filter_name_not_contains = parsed.name_not_contains;
-    const filter_name_starts_with = parsed.name_starts_with;
-    const filter_name_starts_with_nocase = parsed.name_starts_with_nocase;
-    const filter_name_ends_with = parsed.name_ends_with;
-    const filter_name_ends_with_nocase = parsed.name_ends_with_nocase;
-    const filter_label_name = parsed.label_name;
-    const filter_label_name_not = parsed.label_name_not;
-    const filter_label_name_in = parsed.label_name_in;
-    const filter_label_name_not_in = parsed.label_name_not_in;
-    const filter_label_name_contains = parsed.label_name_contains;
-    const filter_label_name_contains_nocase = parsed.label_name_contains_nocase;
-    const filter_label_name_not_contains = parsed.label_name_not_contains;
-    const filter_label_name_starts_with = parsed.label_name_starts_with;
-    const filter_label_name_starts_with_nocase = parsed.label_name_starts_with_nocase;
-    const filter_label_name_ends_with = parsed.label_name_ends_with;
-    const filter_label_name_ends_with_nocase = parsed.label_name_ends_with_nocase;
-    const filter_resolved_address = parsed.resolved_address;
-    const filter_resolver = parsed.resolver;
-    const filter_has_subdomains = parsed.has_subdomains;
-    const filter_subdomain_count_gt = parsed.subdomain_count_gt;
-    const filter_subdomain_count_lt = parsed.subdomain_count_lt;
-    const filter_expiry_gt = parsed.expiry_gt;
-    const filter_expiry_gte = parsed.expiry_gte;
-    const filter_expiry_lt = parsed.expiry_lt;
-    const filter_expiry_lte = parsed.expiry_lte;
-    const filter_expiry_date_gt = parsed.expiry_date_gt;
-    const filter_expiry_date_gte = parsed.expiry_date_gte;
-    const filter_expiry_date_lt = parsed.expiry_date_lt;
-    const filter_expiry_date_lte = parsed.expiry_date_lte;
-    const filter_migrated = parsed.migrated;
-
-    const include_unreachable = parsed.include_unreachable orelse false;
-    const include_unnormalized = parsed.include_unnormalized orelse false;
-
-    const name_filters = db.NameFilters{
-        .token_id = if (parsed.token_id) |v| try normalizeU256Id(allocator, v) else null,
-        .canonical_id = if (parsed.canonical_id) |v| try normalizeU256Id(allocator, v) else null,
-        .registry = parsed.registry,
-        .owner = filter_owner,
-        .owner_in = filter_owner_in,
-        .owner_not = filter_owner_not,
-        .owner_not_in = filter_owner_not_in,
-        .name = filter_name,
-        .name_in = filter_name_in,
-        .name_not = filter_name_not,
-        .name_not_in = filter_name_not_in,
-        .name_contains = filter_name_contains,
-        .name_contains_nocase = filter_name_contains_nocase,
-        .name_not_contains = filter_name_not_contains,
-        .name_starts_with = filter_name_starts_with,
-        .name_starts_with_nocase = filter_name_starts_with_nocase,
-        .name_ends_with = filter_name_ends_with,
-        .name_ends_with_nocase = filter_name_ends_with_nocase,
-        .label_name = filter_label_name,
-        .label_name_not = filter_label_name_not,
-        .label_name_in = filter_label_name_in,
-        .label_name_not_in = filter_label_name_not_in,
-        .label_name_contains = filter_label_name_contains,
-        .label_name_contains_nocase = filter_label_name_contains_nocase,
-        .label_name_not_contains = filter_label_name_not_contains,
-        .label_name_starts_with = filter_label_name_starts_with,
-        .label_name_starts_with_nocase = filter_label_name_starts_with_nocase,
-        .label_name_ends_with = filter_label_name_ends_with,
-        .label_name_ends_with_nocase = filter_label_name_ends_with_nocase,
-        .expiry_gt = filter_expiry_gt,
-        .expiry_gte = filter_expiry_gte,
-        .expiry_lt = filter_expiry_lt,
-        .expiry_lte = filter_expiry_lte,
-        .expiry_date_gt = filter_expiry_date_gt,
-        .expiry_date_gte = filter_expiry_date_gte,
-        .expiry_date_lt = filter_expiry_date_lt,
-        .expiry_date_lte = filter_expiry_date_lte,
-        .resolved_address = filter_resolved_address,
-        .resolver = filter_resolver,
-        .migrated = filter_migrated,
-        .has_subdomains = filter_has_subdomains,
-        .subdomain_count_gt = filter_subdomain_count_gt,
-        .subdomain_count_lt = filter_subdomain_count_lt,
-        .include_unreachable = include_unreachable,
-        .include_unnormalized = include_unnormalized,
-        .is_normalized = parsed.is_normalized,
-        .and_group = try mapFilterGroup(parsed.and_filters, allocator),
-        .or_group = try mapFilterGroup(parsed.or_filters, allocator),
-    };
-
-    const has_filters = parsed.token_id != null or parsed.canonical_id != null or parsed.registry != null or
-        filter_name != null or filter_name_in != null or
-        filter_name_not != null or filter_name_not_in != null or
-        filter_name_contains != null or filter_name_contains_nocase != null or
-        filter_name_not_contains != null or
-        filter_name_starts_with != null or filter_name_starts_with_nocase != null or
-        filter_name_ends_with != null or filter_name_ends_with_nocase != null or
-        filter_label_name != null or filter_label_name_not != null or
-        filter_label_name_in != null or filter_label_name_not_in != null or
-        filter_label_name_contains != null or filter_label_name_contains_nocase != null or
-        filter_label_name_not_contains != null or
-        filter_label_name_starts_with != null or filter_label_name_starts_with_nocase != null or
-        filter_label_name_ends_with != null or filter_label_name_ends_with_nocase != null or
-        filter_owner != null or filter_owner_in != null or
-        filter_owner_not != null or filter_owner_not_in != null or
-        filter_resolved_address != null or filter_resolver != null or filter_has_subdomains != null or
-        filter_subdomain_count_gt != null or filter_subdomain_count_lt != null or
-        filter_expiry_gt != null or filter_expiry_gte != null or
-        filter_expiry_lt != null or filter_expiry_lte != null or
-        filter_expiry_date_gt != null or filter_expiry_date_gte != null or
-        filter_expiry_date_lt != null or filter_expiry_date_lte != null or
-        filter_migrated != null or include_unreachable or
-        include_unnormalized or parsed.is_normalized != null or
-        parsed.and_filters != null or parsed.or_filters != null;
-    _ = has_filters; // keyset path always uses getFilteredNamesKeyset (handles empty filters)
+    const name_filters = try toNameFilters(&parsed, allocator);
 
     // Check which top-level fields are requested
     var wants_edges = false;

@@ -13,6 +13,7 @@ comptime {
     _ = @import("utils/v1_names.zig");
     _ = @import("types/token_id.zig");
     _ = @import("indexer/replay.zig");
+    _ = @import("indexer/v1/ensjs_repair.zig");
     _ = @import("indexer/v2/handlers_resolver_records.zig");
     _ = @import("indexer/discovery_backfill.zig");
     _ = @import("indexer/placeholders.zig");
@@ -1854,9 +1855,9 @@ const ChainOrderFixture = struct {
         try database.commitTransaction();
     }
 
-    fn transferEventsFor(database: *F.db_mod.Database, nh: F.Hash) !usize {
+    fn transferEventsFor(database: *F.db_mod.Database, nh: F.Hash, history: @FieldType(F.db_mod.EventFilterOptions, "history")) !usize {
         var nh_buf: [66]u8 = undefined;
-        const evs = try database.getEventsFiltered(.{ .namehash = nh.toHexBuf(&nh_buf), .limit = 10 });
+        const evs = try database.getEventsFiltered(.{ .namehash = nh.toHexBuf(&nh_buf), .limit = 10, .history = history });
         defer {
             for (evs) |*e| e.deinit(database.allocator);
             database.allocator.free(evs);
@@ -1964,9 +1965,8 @@ test "a .eth 2LD NewOwner moves the owner and an ERC721 Transfer only the regist
         defer row.deinit(database.allocator);
         try std.testing.expect(row.owner.eql(manager));
         try std.testing.expect(row.registrant.eql(buyer));
-        // The reclaim is the one owner change here, and it leaves a Transfer event; the
-        // sale's event is filed under the token, not the name.
-        try std.testing.expectEqual(@as(usize, 1), try C.transferEventsFor(&database, nh));
+        try std.testing.expectEqual(@as(usize, 1), try C.transferEventsFor(&database, nh, .domain));
+        try std.testing.expectEqual(@as(usize, 1), try C.transferEventsFor(&database, nh, .registration));
     }
 }
 
