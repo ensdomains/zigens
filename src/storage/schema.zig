@@ -525,7 +525,7 @@ const SYNC_DROP_INDEXES = [_][]const u8{
 /// unknown_labels.name_id references names(id) ON DELETE CASCADE, so every
 /// deleted names row runs `DELETE FROM unknown_labels WHERE name_id = ?`;
 /// without this index each of those scans the whole table.
-pub const UNKNOWN_LABELS_NAME_ID_INDEX = "CREATE INDEX IF NOT EXISTS idx_unknown_labels_name_id ON unknown_labels(name_id)";
+const UNKNOWN_LABELS_NAME_ID_INDEX = "CREATE INDEX IF NOT EXISTS idx_unknown_labels_name_id ON unknown_labels(name_id)";
 
 const SYNC_CREATE_INDEXES = [_][]const u8{
     "CREATE INDEX IF NOT EXISTS idx_events_protocol ON events(protocol)",
@@ -896,7 +896,7 @@ const SYNC_CREATE_EXPRESSION_INDEXES_PG = [_][]const u8{
 /// builders run with the timeout lifted and put the previous value back after.
 /// Returns the value to restore; null when nothing was changed (SQLite, or the
 /// probe failed, in which case the builds simply run under the timeout).
-pub fn liftStatementTimeout(self: *Database) ?[]u8 {
+fn liftStatementTimeout(self: *Database) ?[]u8 {
     if (!self.isPostgres()) return null;
     var q = Query.init(self, "SHOW statement_timeout") catch return null;
     defer q.deinit();
@@ -910,7 +910,7 @@ pub fn liftStatementTimeout(self: *Database) ?[]u8 {
     return prev;
 }
 
-pub fn restoreStatementTimeout(self: *Database, prev: ?[]u8) void {
+fn restoreStatementTimeout(self: *Database, prev: ?[]u8) void {
     const value = prev orelse return;
     defer self.allocator.free(value);
     var buf: [96]u8 = undefined;
