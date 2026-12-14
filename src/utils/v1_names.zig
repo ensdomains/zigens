@@ -56,10 +56,13 @@ pub fn computeEthNamehash(label: []const u8) Hash {
 /// on Base it is namehash("base.eth"), so registrar/controller 2LDs land under
 /// the right parent.
 pub fn computeChildNamehash(root_node: Hash, label: []const u8) Hash {
-    const label_hash = keccak256Runtime(label);
+    return childFromLabelhash(root_node, computeLabelHash(label));
+}
+
+pub fn childFromLabelhash(root_node: Hash, label_hash: Hash) Hash {
     var input: [64]u8 = undefined;
     @memcpy(input[0..32], &root_node.bytes);
-    @memcpy(input[32..64], &label_hash);
+    @memcpy(input[32..64], &label_hash.bytes);
     const node = keccak256Runtime(&input);
     var result: Hash = undefined;
     @memcpy(&result.bytes, &node);

@@ -31,6 +31,7 @@ const MAX_QUERY_DEPTH: u32 = 10;
 /// Context for nested field resolution
 pub const NestedContext = struct {
     database: *db.Database,
+    registration: ?*const models.Event = null,
     depth: u32,
     allocator: std.mem.Allocator,
     loaders: ?*anyopaque,
@@ -65,6 +66,7 @@ pub const NestedFieldDef = struct {
 pub const EntityConfig = struct {
     /// GraphQL type name (for __typename)
     type_name: []const u8,
+    variant_handler: ?NestedHandler = null,
     /// Field definitions for scalar fields
     field_defs: []const fields.FieldDef,
     /// Optional nested field handlers
@@ -101,6 +103,8 @@ pub fn buildEntityJson(
     var seen_keys_len: usize = 0;
 
     for (selections) |*field| {
+        const variant_field = config.variant_handler != null and field.type_condition != null and !std.mem.eql(u8, field.type_condition.?, "Event");
+        if (variant_field and !std.mem.eql(u8, field.type_condition.?, config.type_name)) continue;
         // Use alias if provided, otherwise use field name (GraphQL spec compliance)
         const output_key = field.alias orelse field.name;
 
@@ -127,6 +131,16 @@ pub fn buildEntityJson(
             try writer.print("\"{s}\":\"{s}\"", .{ output_key, config.type_name });
             first = false;
             continue;
+        }
+
+        if (variant_field) {
+            if (try config.variant_handler.?(ctx, field, nested_ctx)) |value| {
+                defer allocator.free(value);
+                if (!first) try writer.writeAll(",");
+                try writer.print("\"{s}\":{s}", .{ output_key, value });
+                first = false;
+                continue;
+            }
         }
 
         // Try nested field handlers first

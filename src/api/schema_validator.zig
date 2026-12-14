@@ -13,8 +13,7 @@
 ///      `domains(where: { totallyBogus: 1 })`, at any depth.
 ///   4. **Unknown fields in a selection set** — e.g. `domains { notAField }`,
 ///      which used to resolve to null, indistinguishable from a genuine absence.
-///   5. **Fragments on the wrong type** — the schema has no interfaces or
-///      unions, so a type condition must name the enclosing type exactly.
+///   5. **Fragments on the wrong type** — only Event accepts variant conditions.
 ///
 /// The check is purely structural — it doesn't enforce scalar-type
 /// agreement (Int vs String etc.) because the runtime arg parser already
@@ -248,7 +247,7 @@ pub const SchemaValidator = struct {
                 }
                 if (sel.inline_fragment) {
                     try self.typeCondition(type_name, sel.name, sel.pos);
-                    try self.selectionSet(type_name, sel.selections);
+                    try self.selectionSet(sel.name, sel.selections);
                     continue;
                 }
                 try self.field(type_name, sel);
@@ -303,6 +302,7 @@ pub const SchemaValidator = struct {
 
         fn typeCondition(self: *Walk, enclosing: []const u8, condition: []const u8, pos: usize) Error!void {
             if (std.mem.eql(u8, enclosing, condition)) return;
+            if (std.mem.eql(u8, enclosing, "Event") and @import("history.zig").isVariant(condition)) return;
             if (!self.validator.object_types.contains(condition)) {
                 setDiag(pos, "unknown type `{s}` in a fragment type condition", .{condition});
             } else {

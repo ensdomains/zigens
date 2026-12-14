@@ -10,7 +10,7 @@ pub const std_options: std.Options = .{
     .log_level = .info, // Only show info, warn, err (no debug)
 };
 
-const CliMode = enum { index, backfill };
+const CliMode = enum { index, backfill, repair_ensjs };
 
 fn printHelp() void {
     std.debug.print(
@@ -22,6 +22,9 @@ fn printHelp() void {
         \\  --from-block <BLOCK>    Start indexing from this block number
         \\  --to-block <BLOCK>      Stop indexing at this block number (default: continuous)
         \\  --backfill              Rebuild names table from stored events (no RPC needed)
+        \\  --repair-ensjs FIRST LAST [--apply]
+        \\                          Repair V1 history and legacy text keys from cached logs.
+        \\                          Inclusive, max 10000 blocks. Rolls back unless --apply.
         \\  --help                  Show this help message
         \\
         \\Configuration is loaded from .env file. Command-line flags override .env values.
@@ -29,13 +32,16 @@ fn printHelp() void {
     , .{});
 }
 
-const CliArgs = struct { mode: CliMode, from_block: ?u64 };
+const CliArgs = struct { mode: CliMode, from_block: ?u64, repair_range: ?[2]u64 = null, apply: bool = false };
 
 fn parseArgs(process_args: std.process.Args, cfg: *config.Config) !CliArgs {
     var args = process_args.iterate();
 
     var mode: CliMode = .index;
     var from_block: ?u64 = null;
+    var repair_range: ?[2]u64 = null;
+    var apply = false;
+    var index_options = false;
 
     // Skip program name
     _ = args.skip();
@@ -45,8 +51,19 @@ fn parseArgs(process_args: std.process.Args, cfg: *config.Config) !CliArgs {
             printHelp();
             std.process.exit(0);
         } else if (std.mem.eql(u8, arg, "--backfill")) {
+            if (repair_range != null) return error.InvalidArgument;
             mode = .backfill;
+        } else if (std.mem.eql(u8, arg, "--repair-ensjs")) {
+            if (mode != .index) return error.InvalidArgument;
+            mode = .repair_ensjs;
+            repair_range = .{
+                try std.fmt.parseInt(u64, args.next() orelse return error.InvalidArgument, 10),
+                try std.fmt.parseInt(u64, args.next() orelse return error.InvalidArgument, 10),
+            };
+        } else if (std.mem.eql(u8, arg, "--apply")) {
+            apply = true;
         } else if (std.mem.eql(u8, arg, "--from-block")) {
+            index_options = true;
             if (args.next()) |block_str| {
                 from_block = try std.fmt.parseInt(u64, block_str, 10);
                 cfg.start_block = from_block.?;
@@ -55,6 +72,7 @@ fn parseArgs(process_args: std.process.Args, cfg: *config.Config) !CliArgs {
                 return error.InvalidArgument;
             }
         } else if (std.mem.eql(u8, arg, "--to-block")) {
+            index_options = true;
             if (args.next()) |block_str| {
                 cfg.end_block = try std.fmt.parseInt(u64, block_str, 10);
             } else {
@@ -67,7 +85,8 @@ fn parseArgs(process_args: std.process.Args, cfg: *config.Config) !CliArgs {
         }
     }
 
-    return .{ .mode = mode, .from_block = from_block };
+    if ((apply and repair_range == null) or (index_options and repair_range != null)) return error.InvalidArgument;
+    return .{ .mode = mode, .from_block = from_block, .repair_range = repair_range, .apply = apply };
 }
 
 const process_allocator = @import("utils/process_allocator.zig");
@@ -93,6 +112,21 @@ pub fn main(init: std.process.Init) !void {
     // Parse command-line arguments (override .env values)
     const cli = try parseArgs(init.minimal.args, &cfg);
     const mode = cli.mode;
+
+    if (cli.repair_range) |range| {
+        var existing = db.Database{
+            .allocator = allocator,
+            .backend = try db_open.selectBackend(allocator, cfg.backend_kind, cfg.database_path, cfg.database_url),
+        };
+        defer existing.deinit();
+        const root = try @import("types/hash.zig").namehash(allocator, cfg.network.rootName());
+        std.log.info("V1 ENSjs repair: {s} blocks {d}-{d}", .{ cfg.network.toString(), range[0], range[1] });
+        const result = try @import("indexer/v1/ensjs_repair.zig").run(&existing, root, cfg.v1_contracts.base_registrar, range[0], range[1], cli.apply);
+        std.log.info("{s}: {d} cached logs, {d} registrar links, {d} address events, {d} text keys, {d} text events", .{
+            if (cli.apply) "Committed" else "Dry run rolled back", result.logs, result.links, result.addresses, result.keys, result.texts,
+        });
+        return;
+    }
 
     std.log.info("ENSv2 V1 Indexer starting...", .{});
     std.log.info("Network: {s}", .{cfg.network.toString()});
@@ -126,6 +160,7 @@ pub fn main(init: std.process.Init) !void {
     defer idx.deinit();
 
     switch (mode) {
+        .repair_ensjs => unreachable,
         .backfill => {
             std.log.info("Running in --backfill mode: rebuilding V1 from the stored raw logs", .{});
             // Close the GraphQL gate (storage/sync_readiness.zig) while V1 is cleared and

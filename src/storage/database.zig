@@ -669,6 +669,7 @@ pub const Database = struct {
     // (schema/021), not derived from `events`. Single canonical writer per
     // (protocol, namehash) — see registrations.zig for the full rationale.
     pub const getRegistrations = registrations.getRegistrations;
+    pub const getDomainRegistration = registrations.getDomainRegistration;
     pub const getRegistrationCount = registrations.getRegistrationCount;
     pub const insertRegistration = registrations.insertRegistration;
     pub const updateRegistrationEconomics = registrations.updateRegistrationEconomics;

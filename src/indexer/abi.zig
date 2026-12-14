@@ -163,9 +163,7 @@ pub const EventSignatures = struct {
     pub const text_changed = "TextChanged(bytes32,string,string,string)";
     pub const text_changed_hash: Hash = eventHash(text_changed);
 
-    /// TextChanged(bytes32 indexed node, string indexed indexedKey, string value)
-    /// Legacy 3-arg variant emitted by the 2017 LegacyPublicResolver. No `key`
-    /// in the non-indexed payload — only the hashed indexed key is on-chain.
+    /// TextChanged(bytes32 indexed node, string indexed indexedKey, string key)
     pub const legacy_text_changed = "TextChanged(bytes32,string,string)";
     pub const legacy_text_changed_hash: Hash = eventHash(legacy_text_changed);
 
