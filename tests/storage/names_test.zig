@@ -1111,6 +1111,34 @@ fn mkExpiryName(allocator: std.mem.Allocator, name: []const u8, protocol: models
     };
 }
 
+test "migrated V1 domains keep distinct owner and registrant across list and cursor reads" {
+    const allocator = testing.allocator;
+    const database = try helpers.createTestDatabase(allocator);
+    defer helpers.destroyTestDatabase(allocator, database);
+
+    var name = try mkExpiryName(allocator, "migrated.eth", .v1, 1_979_130_095, false);
+    name.registrant = helpers.TEST_OWNER_2;
+    name.migrated = true;
+    try database.insertName(name);
+
+    const filters = names_storage.NameFilters{ .owner = name.owner };
+    const rows = try database.getFilteredNames(filters, 0, 10, .asc, .name);
+    defer {
+        for (rows) |*row| row.deinit(allocator);
+        allocator.free(rows);
+    }
+    var page = try names_storage.getFilteredNamesKeyset(database, filters, null, 10, .asc, .name);
+    defer page.deinit(allocator);
+
+    for ([_][]models.Name{ rows, page.names }) |list| {
+        try testing.expectEqual(@as(usize, 1), list.len);
+        try testing.expect(list[0].migrated);
+        try testing.expect(list[0].owner.eql(name.owner));
+        try testing.expect(list[0].registrant.eql(name.registrant));
+    }
+    try testing.expectEqualStrings("migrated.eth", page.sort_values[0]);
+}
+
 test "getFilteredNames: expiryDate_* filters are grace-aware, expiry_* stay raw" {
     const allocator = testing.allocator;
     const database = try helpers.createTestDatabase(allocator);
