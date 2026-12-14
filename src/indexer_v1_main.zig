@@ -10,7 +10,7 @@ pub const std_options: std.Options = .{
     .log_level = .info, // Only show info, warn, err (no debug)
 };
 
-const CliMode = enum { index, backfill, repair };
+const CliMode = enum { index, backfill };
 
 fn printHelp() void {
     std.debug.print(
@@ -22,10 +22,6 @@ fn printHelp() void {
         \\  --from-block <BLOCK>    Start indexing from this block number
         \\  --to-block <BLOCK>      Stop indexing at this block number (default: continuous)
         \\  --backfill              Rebuild names table from stored events (no RPC needed)
-        \\  --repair-only           Run the one-time V1 contamination repair and exit
-        \\  --repair-test-range <FROM> <TO>
-        \\                          With --repair-only: replay only blocks FROM-TO, report
-        \\                          timings and peak memory, then roll everything back
         \\  --help                  Show this help message
         \\
         \\Configuration is loaded from .env file. Command-line flags override .env values.
@@ -33,14 +29,13 @@ fn printHelp() void {
     , .{});
 }
 
-const CliArgs = struct { mode: CliMode, from_block: ?u64, repair_test_range: ?[2]u64 };
+const CliArgs = struct { mode: CliMode, from_block: ?u64 };
 
 fn parseArgs(process_args: std.process.Args, cfg: *config.Config) !CliArgs {
     var args = process_args.iterate();
 
     var mode: CliMode = .index;
     var from_block: ?u64 = null;
-    var repair_test_range: ?[2]u64 = null;
 
     // Skip program name
     _ = args.skip();
@@ -51,12 +46,6 @@ fn parseArgs(process_args: std.process.Args, cfg: *config.Config) !CliArgs {
             std.process.exit(0);
         } else if (std.mem.eql(u8, arg, "--backfill")) {
             mode = .backfill;
-        } else if (std.mem.eql(u8, arg, "--repair-only")) {
-            mode = .repair;
-        } else if (std.mem.eql(u8, arg, "--repair-test-range")) {
-            const lo = args.next() orelse return error.InvalidArgument;
-            const hi = args.next() orelse return error.InvalidArgument;
-            repair_test_range = .{ try std.fmt.parseInt(u64, lo, 10), try std.fmt.parseInt(u64, hi, 10) };
         } else if (std.mem.eql(u8, arg, "--from-block")) {
             if (args.next()) |block_str| {
                 from_block = try std.fmt.parseInt(u64, block_str, 10);
@@ -73,15 +62,12 @@ fn parseArgs(process_args: std.process.Args, cfg: *config.Config) !CliArgs {
                 return error.InvalidArgument;
             }
         } else {
-            std.log.warn("Unknown argument: {s}", .{arg});
+            std.log.err("Unknown argument: {s}", .{arg});
+            return error.InvalidArgument;
         }
     }
 
-    if (repair_test_range != null and mode != .repair) {
-        std.log.err("--repair-test-range requires --repair-only", .{});
-        return error.InvalidArgument;
-    }
-    return .{ .mode = mode, .from_block = from_block, .repair_test_range = repair_test_range };
+    return .{ .mode = mode, .from_block = from_block };
 }
 
 const process_allocator = @import("utils/process_allocator.zig");
@@ -130,7 +116,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // In backfill mode, disable status server and webhooks to avoid DB lock contention
-    if (mode == .backfill or mode == .repair) {
+    if (mode == .backfill) {
         cfg.status_port = null;
         cfg.webhooks_enabled = false;
     }
@@ -154,7 +140,6 @@ pub fn main(init: std.process.Init) !void {
             try idx.database.setSyncReady(.v1, true);
             std.log.info("Backfill complete. Exiting.", .{});
         },
-        .repair => _ = try @import("indexer/v1/contamination_repair.zig").runWith(&idx, .{ .test_range = cli.repair_test_range }),
         .index => {
             std.log.info("V1 RPC: [CONFIGURED]", .{});
             std.log.info("Start block: {d}", .{cfg.start_block});

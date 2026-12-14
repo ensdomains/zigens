@@ -88,34 +88,16 @@ pub fn blockSpan(db: *Database, protocol: models.Protocol) !?[2]u64 {
 /// Stored logs in [from, to], in chain order. Every slice is allocated from
 /// `allocator` (an arena per replay window, in practice).
 pub fn loadRange(db: *Database, allocator: std.mem.Allocator, protocol: models.Protocol, from: u64, to: u64) ![]Row {
-    return loadRangeExcept(db, allocator, protocol, from, to, null);
-}
-
-/// `loadRange` without the logs of one source.
-pub fn loadRangeExcept(db: *Database, allocator: std.mem.Allocator, protocol: models.Protocol, from: u64, to: u64, skip: ?Source) ![]Row {
-    return loadRangeLimit(db, allocator, protocol, from, to, skip, null);
-}
-
-/// `loadRangeExcept` stopping after the first `limit` logs in chain order.
-pub fn loadRangeLimit(db: *Database, allocator: std.mem.Allocator, protocol: models.Protocol, from: u64, to: u64, skip: ?Source, limit: ?usize) ![]Row {
-    const select =
+    var q = try Query.init(db,
         \\SELECT block_number, log_index, tx_hash, tx_index, block_timestamp, address, topics, data, source
         \\FROM raw_logs
         \\WHERE protocol = ? AND block_number >= ? AND block_number <= ?
-    ;
-    const order = "\nORDER BY block_number, log_index";
-    const filtered = select ++ " AND source <> ?" ++ order;
-    const sql = if (skip == null)
-        (if (limit == null) select ++ order else select ++ order ++ " LIMIT ?")
-    else
-        (if (limit == null) filtered else filtered ++ " LIMIT ?");
-    var q = try Query.init(db, sql);
+        \\ORDER BY block_number, log_index
+    );
     defer q.deinit();
     try q.bindTextStatic(protocol.toString());
     try q.bindInt64(@intCast(from));
     try q.bindInt64(@intCast(to));
-    if (skip) |s| try q.bindTextStatic(@tagName(s));
-    if (limit) |n| try q.bindInt64(@intCast(n));
 
     var rows: std.ArrayList(Row) = .empty;
     while (try q.step()) {
