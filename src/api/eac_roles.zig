@@ -19,6 +19,7 @@
 ///   - masks:    contracts-v2 `EACBaseRolesLib.sol`
 const std = @import("std");
 const models = @import("../types/models.zig");
+const contracts = @import("../contracts.zig");
 
 /// Which contract emitted the `EACRolesChanged` event. Re-exported from
 /// `models` so callers can use `eac_roles.ContractKind` interchangeably.
@@ -40,10 +41,6 @@ const RoleSlot = struct {
     name: []const u8,
     /// Regular-role nybble index, 0-31.
     nybble: u6,
-    /// Roles the contract defines ONLY in their admin form (no regular role at
-    /// this nybble), e.g. registry `ROLE_CAN_TRANSFER_ADMIN`. The bare name is
-    /// never emitted for these — only `<name>_ADMIN` when the admin nybble is set.
-    admin_only: bool = false,
 };
 
 /// Resolver role slots — from `PermissionedResolverLib.sol` of the record-model
@@ -65,17 +62,17 @@ const RESOLVER_ROLES = [_]RoleSlot{
 };
 
 /// Registry role slots — from `RegistryRolesLib.sol`.
-/// `CAN_TRANSFER` is defined only as `ROLE_CAN_TRANSFER_ADMIN = (1 << 28) << 128`
-/// (admin nybble 7) — there is no regular nybble-7 role — so it is admin-only.
+const renew_slot = 4;
+const transfer_slot = 7;
 const REGISTRY_ROLES = [_]RoleSlot{
     .{ .name = "REGISTRAR", .nybble = 0 }, // 1 << 0
     .{ .name = "REGISTER_RESERVED", .nybble = 1 }, // 1 << 4
     .{ .name = "SET_PARENT", .nybble = 2 }, // 1 << 8
     .{ .name = "UNREGISTER", .nybble = 3 }, // 1 << 12
-    .{ .name = "RENEW", .nybble = 4 }, // 1 << 16
+    .{ .name = "RENEW", .nybble = renew_slot },
     .{ .name = "SET_SUBREGISTRY", .nybble = 5 }, // 1 << 20
     .{ .name = "SET_RESOLVER", .nybble = 6 }, // 1 << 24
-    .{ .name = "CAN_TRANSFER", .nybble = 7, .admin_only = true }, // only (1 << 28) << 128
+    .{ .name = "CAN_TRANSFER", .nybble = transfer_slot },
     .{ .name = "UPGRADE", .nybble = 31 }, // 1 << 124
 };
 
@@ -132,6 +129,12 @@ pub fn parseBitmap(hex: []const u8) !u256 {
 /// Caller owns the returned slice and each contained string; free with
 /// `freePermissions`.
 pub fn decode(allocator: std.mem.Allocator, bitmap: u256, kind: ContractKind) ![]const []const u8 {
+    return decodeScoped(allocator, bitmap, kind, .legacy);
+}
+
+const RegistryScope = enum { legacy, root, token };
+
+fn decodeScoped(allocator: std.mem.Allocator, bitmap: u256, kind: ContractKind, scope: RegistryScope) ![]const []const u8 {
     var list: std.ArrayList([]const u8) = .empty;
     errdefer {
         for (list.items) |item| allocator.free(item);
@@ -158,7 +161,9 @@ pub fn decode(allocator: std.mem.Allocator, bitmap: u256, kind: ContractKind) ![
     }
 
     for (slotsFor(kind)) |slot| {
-        if (!slot.admin_only and hasRegularNybble(bitmap, slot.nybble)) {
+        if (kind == .registry and scope == .token and slot.nybble == renew_slot) continue;
+        const admin_only = kind == .registry and scope == .legacy and slot.nybble == transfer_slot;
+        if (!admin_only and hasRegularNybble(bitmap, slot.nybble)) {
             const name = try allocator.dupe(u8, slot.name);
             errdefer allocator.free(name);
             try list.append(allocator, name);
@@ -171,6 +176,16 @@ pub fn decode(allocator: std.mem.Allocator, bitmap: u256, kind: ContractKind) ![
     }
 
     return list.toOwnedSlice(allocator);
+}
+
+/// Registries with root-only renewal also define a regular CAN_TRANSFER role.
+pub fn decodeAssignment(allocator: std.mem.Allocator, hex: []const u8, kind: ContractKind, version: contracts.RegistryRoleVersion, resource: []const u8) ![]const []const u8 {
+    if (kind != .registry or version == .legacy)
+        return decodeHex(allocator, hex, kind);
+
+    const bitmap = parseBitmap(hex) catch return &.{};
+    const root = (parseBitmap(resource) catch 1) == 0;
+    return decodeScoped(allocator, bitmap, kind, if (root) .root else .token);
 }
 
 /// Convenience wrapper: parse the stored hex bitmap then decode. On a malformed
@@ -235,7 +250,26 @@ test "decode resolver ALL_ROLES (live Sepolia 0x11..11) yields all resolver perm
     }, perms);
 }
 
-test "decode registry ALL_ROLES (live 0x11..11) — CAN_TRANSFER is admin-only" {
+test "registry role revisions distinguish root renewal and token permissions" {
+    const allocator = testing.allocator;
+    const bits = "0x10010000" ++ "0" ** 24 ++ "10010000";
+    const token = try decodeAssignment(allocator, bits, .registry, .root_only_renew, "0x1");
+    defer freePermissions(allocator, token);
+    try expectPerms(&.{ "CAN_TRANSFER", "CAN_TRANSFER_ADMIN" }, token);
+    const root = try decodeAssignment(allocator, bits, .registry, .root_only_renew, "0x" ++ "0" ** 64);
+    defer freePermissions(allocator, root);
+    try expectPerms(&.{ "RENEW", "RENEW_ADMIN", "CAN_TRANSFER", "CAN_TRANSFER_ADMIN" }, root);
+
+    const legacy = try decodeAssignment(allocator, bits, .registry, .legacy, "0x1");
+    defer freePermissions(allocator, legacy);
+    try expectPerms(&.{ "RENEW", "RENEW_ADMIN", "CAN_TRANSFER_ADMIN" }, legacy);
+
+    const resolver = try decodeAssignment(allocator, bits, .resolver, .root_only_renew, "0x1");
+    defer freePermissions(allocator, resolver);
+    try expectPerms(&.{ "SET_INTERFACE", "SET_INTERFACE_ADMIN", "LINK", "LINK_ADMIN" }, resolver);
+}
+
+test "legacy registry ALL_ROLES — CAN_TRANSFER is admin-only" {
     const allocator = testing.allocator;
     const perms = try decode(allocator, ALL_ROLES, .registry);
     defer freePermissions(allocator, perms);
