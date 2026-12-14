@@ -37,25 +37,17 @@ const SQL_SELECT_NAMES =
 /// Shorter SELECT for the hot paths, wrapper fields last (34 columns).
 /// Still includes is_reachable/unreachable_since/ttl so callers can honor
 /// reachability filtering and serialize the flag.
-const SQL_SELECT_NAMES_SHORT =
+pub const SQL_NAME_PROJECTION =
     \\SELECT name, label, label_hash, parent_name, parent_namehash, protocol, registry,
     \\       owner, registrant, resolver, token_id, canonical_id, token_version, namehash, expiry,
     \\       registry_locked, migrated, created_block, created_at, registered_at, updated_block, updated_at,
     \\       is_reachable, unreachable_since, ttl, is_legacy, resolved_address, is_normalized, is_wrapped, wrapper_fuses, wrapper_expiry, is_v1_name, v1_label_hash, is_alias
-    \\FROM names
 ;
 
-/// SQL_SELECT_NAMES_SHORT's column list plus a per-parent rank (name ASC, the
-/// getSubdomains order) as a trailing column, derived at comptime so the two
-/// lists cannot drift: a `SELECT * FROM (…) t` over it still parses with
-/// parseNameRowShort (indices 0..33). Backs the batched getSubdomains mirror.
-const SQL_SELECT_NAMES_FROM = "\nFROM names";
-const SQL_SELECT_NAMES_SHORT_RANKED_BY_PARENT = blk: {
-    std.debug.assert(std.mem.endsWith(u8, SQL_SELECT_NAMES_SHORT, SQL_SELECT_NAMES_FROM));
-    break :blk SQL_SELECT_NAMES_SHORT[0 .. SQL_SELECT_NAMES_SHORT.len - SQL_SELECT_NAMES_FROM.len] ++
-        ",\n       ROW_NUMBER() OVER (PARTITION BY parent_name ORDER BY name, protocol) AS rn" ++
-        SQL_SELECT_NAMES_FROM;
-};
+pub const SQL_SELECT_NAMES_SHORT = SQL_NAME_PROJECTION ++ "\nFROM names";
+pub const NAME_COLUMN_COUNT = std.mem.countScalar(u8, SQL_NAME_PROJECTION, ',') + 1;
+const SQL_SELECT_NAMES_SHORT_RANKED_BY_PARENT = SQL_NAME_PROJECTION ++
+    ",\n       ROW_NUMBER() OVER (PARTITION BY parent_name ORDER BY name, protocol) AS rn\nFROM names";
 
 const ROOT_NAMEHASH_HEX: []const u8 = "0x0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -172,8 +164,7 @@ fn parseNameRow(q: *Query, allocator: std.mem.Allocator) !models.Name {
     };
 }
 
-/// Parse a Name model from short query (27 columns, no wrapper fields)
-fn parseNameRowShort(q: *Query, allocator: std.mem.Allocator) !models.Name {
+pub fn parseNameRowShort(q: *Query, allocator: std.mem.Allocator) !models.Name {
     const name_str = q.getTextSlice(0) orelse "";
     const label_str = q.getTextSlice(1) orelse "";
     const label_hash_str = q.getTextSlice(2) orelse "";
