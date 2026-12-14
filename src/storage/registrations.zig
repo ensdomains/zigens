@@ -427,25 +427,27 @@ fn rowToEvent(allocator: std.mem.Allocator, q: *db_module.Query) !models.Event {
     };
 }
 
+const REGISTRATION_SELECT =
+    "SELECT protocol, namehash, label, parent_name, registrant, registered_at, " ++
+    "expiry, block_number, transaction_hash, log_index, event_type, " ++
+    "base_cost, premium, COALESCE(label_name, label) AS label_name, referrer FROM registrations";
+
+pub fn getDomainRegistration(database: *Database, protocol: models.Protocol, namehash: Hash) !?models.Event {
+    var q = try db_module.Query.initCached(database, REGISTRATION_SELECT ++ " WHERE protocol = ? AND namehash = ? ORDER BY block_number DESC, log_index DESC LIMIT 1");
+    defer q.deinit();
+    try q.bindText(protocol.toString());
+    try q.bindHash(namehash);
+    if (!try q.step()) return null;
+    return try rowToEvent(database.allocator, &q);
+}
+
 /// Get registrations matching the filter, ordered by `sort_field`/`order_dir`.
 /// Returns synthetic Event values for resolver/builder compat. Caller owns the
 /// slice and each Event (deinit each).
 pub fn getRegistrations(database: *Database, filter: RegistrationFilterOptions) ![]models.Event {
-    // `label_name` is enriched lazily by Controller-event enrichment
-    // (`updateRegistrationEconomics`). For registrations that don't go through
-    // a Controller path — notably V2 PermissionedRegistry `LabelRegistered`
-    // events that carry the human label inline — the `label_name` column stays
-    // null. Fall back to `label` so `Registration.labelName` is populated for
-    // every registration regardless of which contract emitted it. Subgraph
-    // parity expects a non-null human label.
-    const base_sql =
-        "SELECT protocol, namehash, label, parent_name, registrant, registered_at, " ++
-        "expiry, block_number, transaction_hash, log_index, event_type, " ++
-        "base_cost, premium, COALESCE(label_name, label) AS label_name, referrer FROM registrations";
-
     var sql_buf: std.ArrayList(u8) = .empty;
     defer sql_buf.deinit(database.allocator);
-    try sql_buf.appendSlice(database.allocator, base_sql);
+    try sql_buf.appendSlice(database.allocator, REGISTRATION_SELECT);
 
     var conditions: std.ArrayList([]const u8) = .empty;
     defer conditions.deinit(database.allocator);

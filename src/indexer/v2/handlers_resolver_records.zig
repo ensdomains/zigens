@@ -909,6 +909,30 @@ test "record handlers: create, link, update values, share, default, unlink, clea
     try testing.expectEqual(@as(i64, 19), q.getInt64(0));
 }
 
+test "legacy TextChanged stores the plaintext key and leaves the event value unknown" {
+    const rig = (try TestRig.init()) orelse return;
+    defer rig.deinit();
+    const a = rig.alloc();
+    const db = rig.database;
+    const node = try hash_mod.namehash(a, "ens.eth");
+    const key_hash = try hash_mod.keccak256(a, "avatar");
+    try rig.idx.handleLegacyTextChanged(.v1, TEST_LEGACY, try rig.log(TEST_LEGACY, &.{ wordHash(0), node, key_hash }, try abiEncode(a, &.{.{ .dyn = "avatar" }})));
+    const keys = try db.getTextRecordKeys(TEST_LEGACY, node);
+    defer {
+        for (keys) |key| db.allocator.free(key);
+        db.allocator.free(keys);
+    }
+    try testing.expectEqual(1, keys.len);
+    try testing.expectEqualStrings("avatar", keys[0]);
+    const events = try db.getEventsByNamehash(try node.toHex(a), 10);
+    defer {
+        for (events) |*event| event.deinit(db.allocator);
+        db.allocator.free(events);
+    }
+    try testing.expectEqual(1, events.len);
+    try testing.expect(std.mem.indexOf(u8, events[0].data, "\"key\":\"avatar\",\"value\":null") != null);
+}
+
 test "record handlers: ResourceArgument and legacy DataChanged" {
     const rig = (try TestRig.init()) orelse return;
     defer rig.deinit();

@@ -961,3 +961,101 @@ test "handleQuery: resolver namedResources returns seeded associations" {
     try testing.expect(std.mem.indexOf(u8, result, "\"blockNumber\":123") != null);
     try testing.expect(std.mem.indexOf(u8, result, "00000000000000a1") != null);
 }
+
+test "ENSjs V1 subgraph records, ownership, subnames and typed histories" {
+    const allocator = testing.allocator;
+    var database = try db.Database.init(allocator, ":memory:");
+    defer database.deinit();
+    var handler = try GraphQLHandler.init(allocator, 10, 10000, false);
+    defer handler.deinit();
+    const Address = @import("../types/address.zig").Address;
+    const hashes = @import("../types/hash.zig");
+    const models = @import("../types/models.zig");
+    const owner = try Address.fromHex("0x00000000000000000000000000000000000000aa");
+    const registrant = try Address.fromHex("0x00000000000000000000000000000000000000bb");
+    const resolver = try Address.fromHex("0x00000000000000000000000000000000000000cc");
+    const node = try hashes.namehash(allocator, "ens.eth");
+    const tx = hashes.Hash{ .bytes = [_]u8{1} ** 32 };
+    var name = models.Name{
+        .name = "ens.eth",
+        .namehash = node,
+        .label = "ens",
+        .label_hash = @import("../utils/v1_names.zig").computeLabelHash("ens"),
+        .parent_name = "eth",
+        .parent_namehash = try hashes.namehash(allocator, "eth"),
+        .protocol = .v1,
+        .registry = owner,
+        .owner = owner,
+        .registrant = registrant,
+        .resolver = resolver,
+        .token_id = 1,
+        .canonical_id = 1,
+        .token_version = 1,
+        .expiry = 4102444800,
+        .registry_locked = false,
+        .migrated = false,
+        .created_block = 1,
+        .created_at = 123,
+        .registered_at = 124,
+        .updated_block = 2,
+        .updated_at = 125,
+        .is_wrapped = false,
+        .wrapper_fuses = null,
+        .wrapper_expiry = null,
+        .is_v1_name = true,
+        .v1_label_hash = null,
+    };
+    try database.insertName(name);
+    name.name = "sub.ens.eth";
+    name.namehash = try hashes.namehash(allocator, "sub.ens.eth");
+    name.label = "sub";
+    name.label_hash = @import("../utils/v1_names.zig").computeLabelHash("sub");
+    name.parent_name = "ens.eth";
+    name.parent_namehash = node;
+    name.canonical_id = 2;
+    name.expiry = 0;
+    name.is_legacy = true;
+    name.registrant = Address.zero;
+    try database.insertName(name);
+    try database.insertRegistration(.v1, node, "ens", "eth", owner, 123, 1234, 1, tx, 0, .name_registered);
+    try database.insertRegistration(.v1, node, "ens", "eth", registrant, 124, 4102444800, 2, tx, 1, .name_registered);
+    try database.storeResolverText(node, resolver, "hashed:0x0x72b3", "avatar", .v1, 2, tx, 125);
+    try database.storeResolverAddress(node, resolver, 60, "0x00000000000000000000000000000000000000aa", .v1, 2, tx, 125);
+    const logs = [_]struct { models.EventType, []const u8 }{
+        .{ .name_registered, "{\"owner\":\"0x00000000000000000000000000000000000000bb\",\"expires\":4102444800}" },
+        .{ .resolver_update, "{\"node\":\"0x01\",\"resolver\":\"0x00000000000000000000000000000000000000cc\"}" },
+        .{ .text_changed, "{\"key\":\"hashed:0x0x72b3\",\"value\":\"avatar\"}" },
+        .{ .address_changed, "{\"coinType\":60,\"address\":\"0x00000000000000000000000000000000000000aa\"}" },
+    };
+    for (logs, 0..) |log, i| try database.insertEvent(.{ .event_type = log[0], .protocol = .v1, .block_number = i + 1, .tx_hash = tx, .log_index = @intCast(i), .contract_address = resolver, .name = "ens.eth", .namehash = node, .data = log[1], .timestamp = 125 });
+    const vars = try std.json.parseFromSlice(std.json.Value, allocator,
+        \\{"whereFilter":{"and":[
+        \\  {"or":[{"registrant":"0x00000000000000000000000000000000000000bb"},{"wrappedOwner":"0x00000000000000000000000000000000000000bb"}]},
+        \\  {"or":[{"expiryDate_gt":"2000000000"},{"expiryDate":null}]},
+        \\  {"resolver_not":null}
+        \\]}}
+    , .{});
+    defer vars.deinit();
+    const result = try handler.handleQuery(&database,
+        \\query ($whereFilter:Domain_filter) { domain(id:"ens.eth") {
+        \\    isMigrated createdAt
+        \\    subdomains(first:1, orderBy:name, orderDirection:asc, where:{expiryDate:null}) { name isMigrated }
+        \\    events { type:__typename transactionID ... on NewResolver { resolver { id } } }
+        \\    registration { registrant { id } events { type:__typename ... on NameRegistered { expiryDate } } }
+        \\    resolver { texts events { type:__typename ... on TextChanged { key value } ... on MulticoinAddrChanged { coinType multiaddr:addr } } }
+        \\  }
+        \\  labels:domains(first:1, where:{labelhash:"0x5cee339e13375638553bdf5a6e36ba80fb9f6a4f0783680884d92b558aa471da",labelName_not:null}) { labelName }
+        \\  domains(where:$whereFilter) { name registrant { id } }
+        \\}
+    , vars.value, null, false);
+    defer allocator.free(result);
+    errdefer std.debug.print("{s}\n", .{result});
+    try testing.expect(std.mem.indexOf(u8, result, "\"isMigrated\":true,\"createdAt\":\"123\"") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "\"subdomains\":[{\"name\":\"sub.ens.eth\",\"isMigrated\":false}]") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "\"events\":[{\"type\":\"NewResolver\",\"transactionID\":\"0x01") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "\"registration\":{\"registrant\":{\"id\":\"0x00000000000000000000000000000000000000bb\"}") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "\"events\":[{\"type\":\"NameRegistered\",\"expiryDate\":\"4102444800\"}]") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "\"texts\":[\"avatar\"],\"events\":[{\"type\":\"TextChanged\",\"key\":\"avatar\",\"value\":null},{\"type\":\"MulticoinAddrChanged\",\"coinType\":\"60\",\"multiaddr\":") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "\"labels\":[{\"labelName\":\"ens\"}]") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "\"domains\":[{\"name\":\"ens.eth\",\"registrant\":{\"id\":\"0x00000000000000000000000000000000000000bb\"}}]") != null);
+}

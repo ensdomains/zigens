@@ -33,30 +33,7 @@ pub fn backfillPreMigrationNames(self: *Indexer) !void {
     }
 
     std.log.info("Starting pre-migration names backfill...", .{});
-    const count = try preMigrationPass(self, "");
-    std.log.info("Pre-migration names backfill complete: {d} names created", .{count});
 
-    // Mark backfill as completed
-    mark: {
-        const msql = self.database.upsertExprSql(
-            self.database.allocator,
-            "backfill_status",
-            &.{ "task", "completed", "completed_at", "records_processed" },
-            &.{ "'pre_migration_names'", "1", "?", "?" },
-            .replace,
-        ) catch break :mark;
-        defer self.database.allocator.free(msql);
-        var mq = Query.init(self.database, msql) catch break :mark;
-        defer mq.deinit();
-        mq.bindInt64(zsys.timestamp()) catch break :mark;
-        mq.bindInt64(@intCast(count)) catch break :mark;
-        mq.exec() catch {};
-    }
-}
-
-/// The pre-migration pass without the completion marker, narrowed by `scope`
-/// (SQL appended to the WHERE clause over `temp_pre_migration_names t`).
-pub fn preMigrationPass(self: *Indexer, comptime scope: []const u8) !usize {
     // Query to join temp_pre_migration_names with v1_labels to resolve labels.
     // Only .eth-parented rows are reconstructible from a bare label: the Name
     // below is built as `<label>.eth` with its namehash recomputed against the
@@ -68,7 +45,7 @@ pub fn preMigrationPass(self: *Indexer, comptime scope: []const u8) !usize {
         \\FROM temp_pre_migration_names t
         \\JOIN v1_labels v ON t.label_hash = v.token_id
         \\WHERE t.parent_node = '0x93cdeb708b7545dc668eb9280176169d1c33cfd8ed6f04690a0bcc88a93fc4ae'
-    ++ scope;
+    ;
 
     var q = try Query.init(self.database, query_sql);
     defer q.deinit();
@@ -225,7 +202,24 @@ pub fn preMigrationPass(self: *Indexer, comptime scope: []const u8) !usize {
         }
     }
 
-    return count;
+    std.log.info("Pre-migration names backfill complete: {d} names created", .{count});
+
+    // Mark backfill as completed
+    mark: {
+        const msql = self.database.upsertExprSql(
+            self.database.allocator,
+            "backfill_status",
+            &.{ "task", "completed", "completed_at", "records_processed" },
+            &.{ "'pre_migration_names'", "1", "?", "?" },
+            .replace,
+        ) catch break :mark;
+        defer self.database.allocator.free(msql);
+        var mq = Query.init(self.database, msql) catch break :mark;
+        defer mq.deinit();
+        mq.bindInt64(zsys.timestamp()) catch break :mark;
+        mq.bindInt64(@intCast(count)) catch break :mark;
+        mq.exec() catch {};
+    }
 }
 
 /// Retroactive recovery for .eth 2LD names that were missed during initial indexing.

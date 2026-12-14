@@ -599,9 +599,18 @@ pub fn resolveResolver(ctx: parser.ExecutionContext, field: *const parser.Field)
         return parser.FieldResult{ .json = json };
     };
 
-    const resolver_addr = Address.fromHex(id_arg) catch return error.InvalidAddress;
-
     const database: *db.Database = @ptrCast(@alignCast(ctx.database));
+    if (std.mem.indexOfScalar(u8, id_arg, '-')) |split| {
+        const address = Address.fromHex(id_arg[0..split]) catch return error.InvalidAddress;
+        const node = try Hash.fromHex(id_arg[split + 1 ..]);
+        return .{ .json = try builders.buildResolverJson(address, node, .v1, null, field.selections, .{
+            .database = database,
+            .allocator = allocator,
+            .depth = 0,
+            .loaders = ctx.loaders,
+        }) };
+    }
+    const resolver_addr = Address.fromHex(id_arg) catch return error.InvalidAddress;
     const json = try buildResolverJson(resolver_addr, field.selections, database, allocator, ctx.loaders);
     return parser.FieldResult{ .json = json };
 }

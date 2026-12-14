@@ -13,6 +13,7 @@ comptime {
     _ = @import("utils/v1_names.zig");
     _ = @import("types/token_id.zig");
     _ = @import("indexer/replay.zig");
+    _ = @import("indexer/v1/ensjs_repair.zig");
     _ = @import("indexer/v2/handlers_resolver_records.zig");
     _ = @import("indexer/discovery_backfill.zig");
     _ = @import("indexer/placeholders.zig");
@@ -1619,194 +1620,6 @@ test "V1 --backfill rebuilds from raw_logs exactly what live indexing wrote" {
     try std.testing.expect(!alice_row.is_legacy);
 }
 
-test "V1 contamination repair undoes the V2 phases' writes and leaves V1 data as live indexing wrote it" {
-    try checkContaminationRepair(100_000);
-}
-
-test "V1 contamination repair replays a window too dense to load at once in block-aligned slices" {
-    try checkContaminationRepair(1);
-}
-
-fn checkContaminationRepair(window_rows: usize) !void {
-    const F = LegacyRegistryFixture;
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    var threaded = std.Io.Threaded.init(allocator, .{});
-    defer threaded.deinit();
-    var database = try F.db_mod.Database.init(allocator, ":memory:");
-    defer database.deinit();
-    var idx = F.indexer(allocator, threaded.io(), &database) catch return;
-    defer idx.deinit();
-    idx.config.raw_log_cache = true;
-    idx.config.v2_contracts = try @import("contracts.zig").getContractAddresses(.mainnet);
-    const indexing = @import("indexer/v1/indexing.zig");
-    const event_fetchers = @import("indexer/event_fetchers.zig");
-    const repair = @import("indexer/v1/contamination_repair.zig");
-    const rpc = @import("rpc/client.zig");
-    const Q = F.db_mod.Query;
-
-    const c = idx.config.v1_contracts;
-    const owner = try F.Address.fromHex("0x1111111111111111111111111111111111111111");
-    const v1_resolver = try F.Address.fromHex("0x2222222222222222222222222222222222222222");
-    const target = try F.Address.fromHex("0x3333333333333333333333333333333333333333");
-    const bob_owner = try F.Address.fromHex("0x4444444444444444444444444444444444444444");
-    const v2_resolver = "0x5555555555555555555555555555555555555555";
-    const eth = try F.hash_mod.namehash(allocator, "eth");
-    const alice_label = try F.hash_mod.keccak256(allocator, "alice");
-    const bob_label = try F.hash_mod.keccak256(allocator, "bob");
-    const alice = try F.hash_mod.namehash(allocator, "alice.eth");
-    const bob = try F.hash_mod.namehash(allocator, "bob.eth");
-
-    var owner_topic = F.Hash.zero;
-    @memcpy(owner_topic.bytes[12..32], &owner.bytes);
-    var bob_topic = F.Hash.zero;
-    @memcpy(bob_topic.bytes[12..32], &bob_owner.bytes);
-    var expires = [_]u8{0} ** 32;
-    std.mem.writeInt(u256, &expires, 1_900_000_000, .big);
-
-    const L = struct {
-        fn log(a: std.mem.Allocator, address: F.Address, topics: []const F.Hash, data: []const u8, block: u64) !rpc.Log {
-            return syntheticLog(address, try a.dupe(F.Hash, topics), try a.dupe(u8, data), block, 1_500_000_000 + block);
-        }
-        fn logAt(a: std.mem.Allocator, address: F.Address, topics: []const F.Hash, data: []const u8, block: u64, log_index: u32) !rpc.Log {
-            var l = try log(a, address, topics, data, block);
-            l.log_index = log_index;
-            return l;
-        }
-        fn labelReserved(a: std.mem.Allocator, registry: F.Address, label: []const u8, block: u64) !rpc.Log {
-            const label_hash = try F.hash_mod.keccak256(a, label);
-            var data = [_]u8{0} ** 128;
-            std.mem.writeInt(u256, data[0..32], 0x40, .big);
-            std.mem.writeInt(u256, data[32..64], 2_000_000_000, .big);
-            std.mem.writeInt(u256, data[64..96], label.len, .big);
-            @memcpy(data[96..][0..label.len], label);
-            return log(a, registry, &.{ F.abi.EventSignatures.label_reserved_hash, label_hash, label_hash, F.Hash.zero }, &data, block);
-        }
-    };
-
-    var base = [_]rpc.Log{
-        try L.log(allocator, c.base_registrar, &.{ F.abi.EventSignatures.base_registrar_name_registered_hash, alice_label, owner_topic }, &expires, 9_400_000),
-        try L.log(allocator, c.base_registrar, &.{ F.abi.EventSignatures.base_registrar_name_registered_hash, bob_label, bob_topic }, &expires, 9_400_004),
-    };
-    var registry = [_]rpc.Log{
-        try L.log(allocator, c.ens_registry, &.{ F.abi.EventSignatures.new_owner_hash, eth, alice_label }, try F.addressWord(allocator, owner), 9_400_001),
-        try L.logAt(allocator, c.ens_registry, &.{ F.abi.EventSignatures.new_resolver_hash, alice }, try F.addressWord(allocator, v1_resolver), 9_400_001, 1),
-        try L.log(allocator, c.ens_registry, &.{ F.abi.EventSignatures.new_owner_hash, eth, bob_label }, try F.addressWord(allocator, bob_owner), 9_400_003),
-    };
-    var resolver_logs = [_]rpc.Log{
-        try L.log(allocator, v1_resolver, &.{ F.abi.EventSignatures.legacy_addr_changed_hash, alice }, try F.addressWord(allocator, target), 9_400_005),
-    };
-    try database.beginTransaction();
-    idx.write_buffer.active = true;
-    _ = try indexing.dispatchV1Groups(&idx, .v1, .{ .controller = &.{}, .base_registrar = &base, .registry = &registry, .name_wrapper = &.{}, .reverse_registrar = &.{} });
-    idx.write_buffer.active = false;
-    try idx.write_buffer.flush(&database);
-    var processed: usize = 0;
-    var skipped: usize = 0;
-    var type_ns: [F.Indexer.RESOLVER_EVENTS.len]i128 = @splat(0);
-    var type_count: [F.Indexer.RESOLVER_EVENTS.len]usize = @splat(0);
-    try event_fetchers.processResolverChunk(&idx, .v1, &resolver_logs, null, &processed, &skipped, &type_ns, &type_count);
-    try database.commitTransaction();
-    const clean = try v1Snapshot(allocator, &database);
-
-    // What the V1-only indexer did past v2_deployment_block: the V2 ETHRegistry's
-    // reservations upserted onto the V1 row (owner zeroed) and created V2-only
-    // rows, and V2 ResolverUpdated registered a resolver whose records it indexed.
-    const eth_registry = idx.config.v2_contracts.eth_registry;
-    try F.Indexer.handleLabelReserved(&idx, .v1, try L.labelReserved(allocator, eth_registry, "alice", 26_200_000));
-    try F.Indexer.handleLabelReserved(&idx, .v1, try L.labelReserved(allocator, eth_registry, "carol", 26_200_001));
-    {
-        var row = try F.row(&database, alice);
-        defer row.deinit(database.allocator);
-        try std.testing.expect(row.owner.isZero());
-    }
-    var eth_registry_buf: [42]u8 = undefined;
-    const eth_registry_hex = eth_registry.toHexBuf(&eth_registry_buf);
-    var alice_buf: [66]u8 = undefined;
-    const alice_hex = alice.toHexBuf(&alice_buf);
-    for ([_][]const u8{ v2_resolver, "0x2222222222222222222222222222222222222222" }, 0..) |res, i| {
-        var q = try Q.init(&database, "INSERT INTO events (protocol, event_type, block_number, tx_hash, log_index, contract_address, name, namehash, data, timestamp) VALUES ('v1', 'ResolverUpdated', ?, ?, 0, ?, 'alice.eth', ?, ?, 0)");
-        defer q.deinit();
-        try q.bindInt64(@intCast(26_200_010 + i));
-        try q.bindText(try std.fmt.allocPrint(allocator, "0x{x:0>64}", .{26_200_010 + i}));
-        try q.bindText(eth_registry_hex);
-        try q.bindText(alice_hex);
-        try q.bindText(try std.fmt.allocPrint(allocator, "{{\"tokenId\":1,\"resolver\":\"{s}\",\"sender\":\"0x0000000000000000000000000000000000000000\"}}", .{res}));
-        try q.exec();
-    }
-    try database.exec("INSERT INTO known_resolvers (protocol, address, first_seen_block, last_indexed_block) VALUES ('v1', '" ++ v2_resolver ++ "', 26200010, 26200010)");
-    try database.exec("INSERT INTO resolver_texts (namehash, resolver, key, value, protocol, block_number, transaction_hash, timestamp) VALUES ('0x00', '" ++ v2_resolver ++ "', 'url', 'x', 'v1', 26200011, '0x00', 0)");
-    try database.exec("INSERT INTO known_subregistries (protocol, address, first_seen_block, last_indexed_block) VALUES ('v1', '0x6666666666666666666666666666666666666666', 26200012, 26200012)");
-    try @import("storage/raw_logs.zig").insertBatch(&database, .v1, &.{.{
-        .log = try L.log(allocator, try F.Address.fromHex(v2_resolver), &.{ F.abi.EventSignatures.legacy_addr_changed_hash, alice }, try F.addressWord(allocator, target), 26_200_013),
-        .block_timestamp = 0,
-        .source = .resolver,
-    }});
-    {
-        var q = try Q.init(&database, "UPDATE names SET is_reachable = 0, unreachable_since = 1 WHERE protocol = 'v1' AND namehash = ?");
-        defer q.deinit();
-        var bob_buf: [66]u8 = undefined;
-        try q.bindText(bob.toHexBuf(&bob_buf));
-        try q.exec();
-    }
-
-    const Count = struct {
-        fn of(d: *F.db_mod.Database, comptime sql: []const u8) !i64 {
-            var q = try Q.init(d, sql);
-            defer q.deinit();
-            _ = try q.step();
-            return q.getInt64(0);
-        }
-    };
-
-    // A test range replays and measures, then leaves the database as it found it.
-    const contaminated = try v1Snapshot(allocator, &database);
-    const trial = try repair.runWith(&idx, .{ .window_rows = window_rows, .test_range = .{ 0, std.math.maxInt(u64) } });
-    try std.testing.expectEqual(@as(u64, 2), trial.affected);
-    try std.testing.expectEqual(@as(u64, 1), trial.without_row);
-    try std.testing.expectEqualStrings(contaminated, try v1Snapshot(allocator, &database));
-    try std.testing.expectEqual(@as(i64, 1), try Count.of(&database, "SELECT COUNT(*) FROM raw_logs WHERE address = '" ++ v2_resolver ++ "'"));
-
-    const outcome = try repair.runWith(&idx, .{ .window_rows = window_rows });
-    try std.testing.expectEqual(@as(u64, 2), outcome.affected);
-    try std.testing.expectEqual(@as(u64, 1), outcome.v2_resolvers);
-    try std.testing.expectEqual(@as(u64, 1), outcome.without_row);
-    try std.testing.expectEqualStrings(clean, try v1Snapshot(allocator, &database));
-    try std.testing.expectEqual(@as(i64, 0), try Count.of(&database, "SELECT COUNT(*) FROM resolver_texts WHERE resolver = '" ++ v2_resolver ++ "'"));
-    try std.testing.expectEqual(@as(i64, 0), try Count.of(&database, "SELECT COUNT(*) FROM known_resolvers WHERE address = '" ++ v2_resolver ++ "'"));
-    try std.testing.expectEqual(@as(i64, 1), try Count.of(&database, "SELECT COUNT(*) FROM known_resolvers WHERE address = '0x2222222222222222222222222222222222222222'"));
-    try std.testing.expectEqual(@as(i64, 0), try Count.of(&database, "SELECT COUNT(*) FROM known_subregistries"));
-    try std.testing.expectEqual(@as(i64, 0), try Count.of(&database, "SELECT COUNT(*) FROM raw_logs WHERE address = '" ++ v2_resolver ++ "'"));
-    try std.testing.expectEqual(@as(i64, 1), try Count.of(&database, "SELECT COUNT(*) FROM raw_logs WHERE source = 'resolver' AND address = '0x2222222222222222222222222222222222222222'"));
-    try std.testing.expectEqual(@as(i64, 0), try Count.of(&database, "SELECT COUNT(*) FROM names WHERE is_reachable = 0"));
-
-    try std.testing.expect((try repair.run(&idx)).skipped);
-}
-
-test "V1 contamination repair on a clean database only records that it ran" {
-    const F = LegacyRegistryFixture;
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    var threaded = std.Io.Threaded.init(allocator, .{});
-    defer threaded.deinit();
-    var database = try F.db_mod.Database.init(allocator, ":memory:");
-    defer database.deinit();
-    var idx = F.indexer(allocator, threaded.io(), &database) catch return;
-    defer idx.deinit();
-    idx.config.v2_contracts = try @import("contracts.zig").getContractAddresses(.mainnet);
-    const repair = @import("indexer/v1/contamination_repair.zig");
-
-    try F.newOwner(&idx, allocator, idx.config.v1_contracts.ens_registry, try F.hash_mod.namehash(allocator, "eth"), "kept", try F.Address.fromHex("0x1111111111111111111111111111111111111111"), 9_500_000);
-    const before = try v1Snapshot(allocator, &database);
-    const outcome = try repair.run(&idx);
-    try std.testing.expectEqual(@as(u64, 0), outcome.affected);
-    try std.testing.expect(!outcome.skipped);
-    try std.testing.expectEqualStrings(before, try v1Snapshot(allocator, &database));
-    try std.testing.expect((try repair.run(&idx)).skipped);
-}
-
 test "V1 --backfill refuses to clear V1 data it cannot rebuild" {
     const F = LegacyRegistryFixture;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -2042,9 +1855,9 @@ const ChainOrderFixture = struct {
         try database.commitTransaction();
     }
 
-    fn transferEventsFor(database: *F.db_mod.Database, nh: F.Hash) !usize {
+    fn transferEventsFor(database: *F.db_mod.Database, nh: F.Hash, history: @FieldType(F.db_mod.EventFilterOptions, "history")) !usize {
         var nh_buf: [66]u8 = undefined;
-        const evs = try database.getEventsFiltered(.{ .namehash = nh.toHexBuf(&nh_buf), .limit = 10 });
+        const evs = try database.getEventsFiltered(.{ .namehash = nh.toHexBuf(&nh_buf), .limit = 10, .history = history });
         defer {
             for (evs) |*e| e.deinit(database.allocator);
             database.allocator.free(evs);
@@ -2152,9 +1965,8 @@ test "a .eth 2LD NewOwner moves the owner and an ERC721 Transfer only the regist
         defer row.deinit(database.allocator);
         try std.testing.expect(row.owner.eql(manager));
         try std.testing.expect(row.registrant.eql(buyer));
-        // The reclaim is the one owner change here, and it leaves a Transfer event; the
-        // sale's event is filed under the token, not the name.
-        try std.testing.expectEqual(@as(usize, 1), try C.transferEventsFor(&database, nh));
+        try std.testing.expectEqual(@as(usize, 1), try C.transferEventsFor(&database, nh, .domain));
+        try std.testing.expectEqual(@as(usize, 1), try C.transferEventsFor(&database, nh, .registration));
     }
 }
 

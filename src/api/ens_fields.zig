@@ -333,6 +333,7 @@ pub const EventFields = [_]FieldDef{
     FieldDef.string("type", getEventType),
     FieldDef.int("blockNumber", getEventBlockNumber),
     FieldDef.hashField("transactionHash", getEventTransactionHash),
+    FieldDef.hashField("transactionID", getEventTransactionHash),
     FieldDef.int("timestamp", getEventTimestamp),
     FieldDef.optionalString("name", getEventName),
     FieldDef.optionalHash("namehash", getEventNamehash),
@@ -621,7 +622,7 @@ fn getDomainTokenVersion(ctx: *anyopaque, _: std.mem.Allocator) anyerror!FieldVa
 /// Get domain isMigrated
 fn getDomainIsMigrated(ctx: *anyopaque, _: std.mem.Allocator) anyerror!FieldValue {
     const name = getNameCtx(ctx);
-    return FieldValue{ .bool_val = name.migrated };
+    return FieldValue{ .bool_val = if (name.protocol == .v1) !name.is_legacy else name.migrated };
 }
 
 /// Get domain namehash (hex)
@@ -631,9 +632,9 @@ fn getDomainNamehash(ctx: *anyopaque, _: std.mem.Allocator) anyerror!FieldValue 
 }
 
 /// Get domain createdAt
-fn getDomainCreatedAt(ctx: *anyopaque, _: std.mem.Allocator) anyerror!FieldValue {
-    const name = getNameCtx(ctx);
-    return FieldValue{ .int = name.created_at };
+fn writeDomainCreatedAt(ctx: *anyopaque, output_key: []const u8, writer: *std.Io.Writer, _: std.mem.Allocator) !bool {
+    try writer.print("\"{s}\":\"{d}\"", .{ output_key, getNameCtx(ctx).created_at });
+    return true;
 }
 
 /// Get domain registrationDate (current registration timestamp, updates on re-registration)
@@ -733,7 +734,7 @@ pub const DomainBuildFields = [_]FieldDef{
     FieldDef.int("ttl", getDomainTTL),
     FieldDef.boolean("isLegacy", getDomainIsLegacy),
     FieldDef.int("gracePeriodEnd", getDomainGracePeriodEnd),
-    FieldDef.int("createdAt", getDomainCreatedAt),
+    FieldDef.customScalar("createdAt", writeDomainCreatedAt),
     FieldDef.int("registrationDate", getDomainRegistrationDate),
 };
 
@@ -818,6 +819,7 @@ fn getResolverBuildId(ctx: *anyopaque, allocator: std.mem.Allocator) anyerror!Fi
     defer allocator.free(addr_hex);
     const namehash_hex = try rctx.namehash.toHex(allocator);
     defer allocator.free(namehash_hex);
+    if (rctx.protocol == .v1) return .{ .owned_string = try std.fmt.allocPrint(allocator, "{s}-{s}", .{ addr_hex, namehash_hex }) };
     const id = try std.fmt.allocPrint(allocator, "{d}-{s}-{s}-{s}", .{
         rctx.chain_id,
         rctx.protocol.toString(),

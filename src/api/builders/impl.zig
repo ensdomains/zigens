@@ -24,6 +24,7 @@ const jw = @import("../../lib/graphql/json_writer.zig");
 
 // Import ENS-specific modules
 const fields = @import("../ens_fields.zig");
+const history = @import("../history.zig");
 const json_builder = @import("../json_builder.zig");
 const universal = @import("../../resolve/universal.zig");
 const loaders = @import("../loaders.zig");
@@ -482,17 +483,42 @@ fn eventAsEACRolesChangedHandler(ctx: *anyopaque, field: *const parser.Field, ne
     return try out.toOwnedSlice(allocator);
 }
 
-/// Build Event JSON with nested field selection support
+fn historyField(ctx: *anyopaque, field: *const parser.Field, nested_ctx: json_builder.NestedContext) anyerror!?[]u8 {
+    if (std.mem.eql(u8, field.name, "id")) return null;
+    const event: *const models.Event = @ptrCast(@alignCast(ctx));
+    var arena = std.heap.ArenaAllocator.init(nested_ctx.allocator);
+    defer arena.deinit();
+    const allocator = nested_ctx.allocator;
+    const value = try history.payloadField(arena.allocator(), event, field.name);
+    if (value == .string and field.selections.len > 0) {
+        const address = Address.fromHex(value.string) catch return try allocator.dupe(u8, "null");
+        const child = NestedContext{ .database = @ptrCast(@alignCast(nested_ctx.database)), .depth = nested_ctx.depth + 1, .allocator = allocator, .loaders = nested_ctx.loaders };
+        if (std.mem.eql(u8, field.name, "resolver")) {
+            if (address.isZero()) return try allocator.dupe(u8, "null");
+            return try buildResolverJson(address, event.namehash orelse return try allocator.dupe(u8, "null"), event.protocol, event.name, field.selections, child);
+        }
+        return try buildAccountJson(address, field.selections, child);
+    }
+    if (value == .integer) return try std.fmt.allocPrint(allocator, "\"{d}\"", .{value.integer});
+    if (value == .number_string) return try std.json.Stringify.valueAlloc(allocator, value.number_string, .{});
+    return try std.json.Stringify.valueAlloc(allocator, value, .{});
+}
+
 pub fn buildEventJson(
     event: *const models.Event,
     selections: []const parser.Field,
     ctx: NestedContext,
 ) anyerror![]u8 {
+    var config = EventEntityConfig;
+    config.variant_handler = historyField;
+    if (event.protocol == .v1) {
+        if (history.variant(event)) |variant| config.type_name = @tagName(variant);
+    }
     return json_builder.buildEntityJson(
         ctx.allocator,
         @ptrCast(@constCast(event)),
         selections,
-        &EventEntityConfig,
+        &config,
         .{
             .database = ctx.database,
             .depth = ctx.depth,
@@ -579,6 +605,7 @@ const RegistrationEntityConfig = json_builder.EntityConfig{
     .field_defs = &fields.RegistrationFields,
     .nested_fields = &[_]json_builder.NestedFieldDef{
         .{ .name = "domain", .handler = domainNestedHandler },
+        .{ .name = "events", .handler = registrationEventsHandler },
         .{ .name = "expiryDate", .handler = registrationExpiryDateHandler },
         .{ .name = "registrant", .handler = registrationRegistrantHandler },
     },
@@ -1614,6 +1641,7 @@ const ResolverBuildEntityConfig = json_builder.EntityConfig{
     .type_name = "Resolver",
     .field_defs = &fields.ResolverBuildFields,
     .nested_fields = &[_]json_builder.NestedFieldDef{
+        .{ .name = "events", .handler = resolverEventsHandler },
         .{ .name = "addr", .handler = resolverAddrHandler },
         .{ .name = "addresses", .handler = resolverAddressesHandler },
         .{ .name = "coinTypes", .handler = resolverCoinTypesHandler },
@@ -1943,6 +1971,16 @@ fn domainSubregistryHandler(ctx: *anyopaque, field: *const parser.Field, nested_
     return try nested_ctx.allocator.dupe(u8, "null");
 }
 
+fn domainRegistrationHandler(_: *anyopaque, field: *const parser.Field, nested_ctx: json_builder.NestedContext) anyerror!?[]u8 {
+    const event = nested_ctx.registration orelse return try nested_ctx.allocator.dupe(u8, "null");
+    return try buildRegistrationJson(event, field.selections, .{
+        .database = nested_ctx.database,
+        .depth = nested_ctx.depth + 1,
+        .allocator = nested_ctx.allocator,
+        .loaders = nested_ctx.loaders,
+    });
+}
+
 /// Domain nested field handler: subdomains
 fn domainSubdomainsHandler(ctx: *anyopaque, field: *const parser.Field, nested_ctx: json_builder.NestedContext) anyerror!?[]u8 {
     const domain: *const models.Name = @ptrCast(@alignCast(ctx));
@@ -1962,6 +2000,10 @@ fn domainSubdomainsHandler(ctx: *anyopaque, field: *const parser.Field, nested_c
             database.allocator.free(owned);
         }
         const subdomains: []const models.Name = blk: {
+            if (domain_resolvers.hasSubdomainFilters(field)) {
+                owned = try domain_resolvers.filteredSubdomains(database, nested_ctx.allocator, field, domain.namehash, page.skip, page.first);
+                break :blk owned;
+            }
             if (nested_ctx.loaders) |lp| {
                 const lc: *loaders.LoaderContext = @ptrCast(@alignCast(lp));
                 if (lc.lookupSubdomainPage(parent_name, page.skip, page.first)) |batched| break :blk batched;
@@ -2046,6 +2088,11 @@ pub fn parseDomainEventsFilter(field: *const parser.Field, allocator: std.mem.Al
 
 fn domainEventsHandler(ctx: *anyopaque, field: *const parser.Field, nested_ctx: json_builder.NestedContext) anyerror!?[]u8 {
     const domain: *const models.Name = @ptrCast(@alignCast(ctx));
+    for (field.selections) |sel| {
+        if (std.mem.eql(u8, sel.name, "transactionID") or (sel.type_condition != null and history.isVariant(sel.type_condition.?))) {
+            return try historyEvents(field, nested_ctx, domain.namehash, domain.protocol, .domain, null);
+        }
+    }
     const database: *db.Database = @ptrCast(@alignCast(nested_ctx.database));
 
     var parsed = try parseDomainEventsFilter(field, nested_ctx.allocator);
@@ -2089,6 +2136,51 @@ fn domainEventsHandler(ctx: *anyopaque, field: *const parser.Field, nested_ctx: 
     try arr.end();
 
     return try json.toOwnedSlice();
+}
+
+fn registrationEventsHandler(ctx: *anyopaque, field: *const parser.Field, nested_ctx: json_builder.NestedContext) anyerror!?[]u8 {
+    const registration: *const models.Event = @ptrCast(@alignCast(ctx));
+    return try historyEvents(field, nested_ctx, registration.namehash orelse return try nested_ctx.allocator.dupe(u8, "[]"), registration.protocol, .registration, null);
+}
+
+fn resolverEventsHandler(ctx: *anyopaque, field: *const parser.Field, nested_ctx: json_builder.NestedContext) anyerror!?[]u8 {
+    const resolver: *const fields.ResolverBuildContext = @ptrCast(@alignCast(ctx));
+    return try historyEvents(field, nested_ctx, resolver.namehash, resolver.protocol, .resolver, resolver.resolver);
+}
+
+fn historyEvents(field: *const parser.Field, nested_ctx: json_builder.NestedContext, node: Hash, protocol: models.Protocol, scope: @FieldType(db.EventFilterOptions, "history"), resolver: ?Address) ![]u8 {
+    const allocator = nested_ctx.allocator;
+    if (nested_ctx.at_block != null) return allocator.dupe(u8, "[]");
+    const database: *db.Database = @ptrCast(@alignCast(nested_ctx.database));
+    var parsed = try parseDomainEventsFilter(field, allocator);
+    defer parsed.deinit(allocator);
+    var nh_buf: [66]u8 = undefined;
+    var addr_buf: [42]u8 = undefined;
+    parsed.opts.history = scope;
+    parsed.opts.protocol = protocol;
+    parsed.opts.namehash = node.toHexBuf(&nh_buf);
+    parsed.opts.order_dir = api_common.parseOrderDirection(field, db.EventOrderDir, .asc);
+    if (resolver) |addr| parsed.opts.contract_address = addr.toHexBuf(&addr_buf);
+    const events = try database.getEventsFiltered(parsed.opts);
+    defer {
+        for (events) |*event| event.deinit(database.allocator);
+        database.allocator.free(events);
+    }
+    var json: std.Io.Writer.Allocating = .init(allocator);
+    errdefer json.deinit();
+    var arr = try jw.arrayOn(&json.writer);
+    for (events) |*event| {
+        const item = try buildEventJson(event, field.selections, .{
+            .database = database,
+            .depth = nested_ctx.depth + 1,
+            .allocator = allocator,
+            .loaders = nested_ctx.loaders,
+        });
+        defer allocator.free(item);
+        try arr.itemRaw(item);
+    }
+    try arr.end();
+    return json.toOwnedSlice();
 }
 
 /// Domain nested field handler: domain (recursive)
@@ -2595,6 +2687,7 @@ const DomainBuildEntityConfig = json_builder.EntityConfig{
         .{ .name = "resolver", .handler = domainResolverHandler },
         .{ .name = "subregistry", .handler = domainSubregistryHandler },
         .{ .name = "parent", .handler = domainParentHandler },
+        .{ .name = "registration", .handler = domainRegistrationHandler },
         .{ .name = "subdomains", .handler = domainSubdomainsHandler },
         .{ .name = "subdomainsCount", .handler = domainSubdomainsCountHandler },
         // Subgraph-parity alias for subdomainsCount; same resolver.
@@ -2626,6 +2719,16 @@ pub fn buildDomainJson(
         return try std.fmt.allocPrint(ctx.allocator, "{{\"id\":\"{s}\"}}", .{nh_hex});
     }
 
+    var registration: ?models.Event = null;
+    defer if (registration) |*event| event.deinit(ctx.database.allocator);
+    if (ctx.at_block == null) {
+        for (selections) |field| {
+            if (std.mem.eql(u8, field.name, "registration")) {
+                registration = try ctx.database.getDomainRegistration(domain.protocol, domain.namehash);
+                break;
+            }
+        }
+    }
     return json_builder.buildEntityJson(
         ctx.allocator,
         @ptrCast(@constCast(domain)),
@@ -2633,6 +2736,7 @@ pub fn buildDomainJson(
         &DomainBuildEntityConfig,
         .{
             .database = ctx.database,
+            .registration = if (registration) |*event| event else null,
             .depth = ctx.depth,
             .allocator = ctx.allocator,
             .loaders = ctx.loaders,

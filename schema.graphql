@@ -336,6 +336,7 @@ type EACRoleAssignmentConnection {
 
 """An ENS domain name"""
 type Domain {
+  registration: Registration
   """Domain namehash (ERC-137 node hash), matching the ENS subgraph. The singular `domain(id:)` lookup still accepts a name or a namehash."""
   id: String!
 
@@ -352,7 +353,7 @@ type Domain {
   parent: Domain
 
   """Direct subdomains of this domain, ordered by name. Returns at most `first` children (default 10, max 1000); page with `skip` and compare against `subdomainCount` before assuming the list is complete."""
-  subdomains(first: Int = 10, skip: Int = 0): [Domain!]!
+  subdomains(first: Int = 10, skip: Int = 0, where: DomainFilter, orderBy: Domain_orderBy, orderDirection: OrderDirection): [Domain!]!
 
   """Address this domain resolves to"""
   resolvedAddress: Account
@@ -372,7 +373,7 @@ type Domain {
   """V1-only provenance: true when the row's most recent update came from the legacy pre-2020 ENS Registry (0x314159…); false when it's been touched by the canonical post-2020 Registry (0x00…2e1e) or for V2 names."""
   isLegacy: Boolean!
 
-  """Whether this domain has been migrated to V2"""
+  """For V1, whether the name uses the canonical registry. For V2, whether migrated from V1."""
   isMigrated: Boolean!
 
   """Whether this name is currently wrapped in V1 NameWrapper. When true, the `owner` field returns the wrapped-token owner (EOA), NOT the NameWrapper contract address — this is a deliberate divergence from the ENS subgraph for client convenience. Subgraph clients that need the NameWrapper-as-owner shape should query the on-chain `ownerOf()` directly. An emancipated (PARENT_CANNOT_CONTROL) name whose wrapper expiry has passed has no owner: `owner` is the zero address and owner filters skip it."""
@@ -405,7 +406,7 @@ type Domain {
   unreachableSince: Int
 
   """Timestamp when domain was created"""
-  createdAt: Int!
+  createdAt: String!
 
   """Timestamp when domain was registered"""
   registrationDate: Int
@@ -616,6 +617,7 @@ type Alias {
 
 """A resolver contract for an ENS domain"""
 type Resolver {
+  events(first: Int = 100, orderDirection: OrderDirection): [Event!]!
   """Resolver contract address"""
   id: String!
 
@@ -689,6 +691,7 @@ type Resolver {
 
 """A domain registration record"""
 type Registration {
+  events(first: Int = 100, orderDirection: OrderDirection): [Event!]!
   """Registration identifier"""
   id: String!
 
@@ -918,6 +921,7 @@ type Event {
 
   """Transaction hash"""
   transactionHash: String!
+  transactionID: String!
 
   """Timestamp when event occurred"""
   timestamp: Int!
@@ -978,6 +982,24 @@ type Event {
 
 """Filter criteria for querying domains"""
 input DomainFilter {
+  parent_not: String
+  labelhash: String
+  registrant: String
+  registrant_not: String
+  wrappedOwner: String
+  resolver_not: String
+  name_gt: String
+  name_lt: String
+  labelName_gt: String
+  labelName_lt: String
+  id_gt: String
+  id_lt: String
+  createdAt_gt: Int
+  createdAt_gte: Int
+  createdAt_lt: Int
+  createdAt_lte: Int
+  expiryDate: Int
+
   """Exact match on the current versioned ERC-1155 token id (ensv2 extension) — the labelhash with its low 32 bits replaced by the token's version counter, exactly what NFT platforms send. Accepts 0x-hex or decimal. Hashing is one-way, so this is the tokenId-to-name reverse path; combine with `registry` to scope to one registry contract."""
   tokenId: String
 
@@ -1541,6 +1563,7 @@ enum PrimaryNameVerification {
 
 """Fields to order Domain results by"""
 enum Domain_orderBy {
+  labelName
   id
   name
   createdAt
@@ -1562,3 +1585,26 @@ enum Registration_orderBy {
   registrationDate
   expiryDate
 }
+
+type Transfer { owner: Account }
+type NewOwner { owner: Account }
+type NewResolver { resolver: Resolver }
+type NewTTL { ttl: String }
+type WrappedTransfer { owner: Account }
+type NameWrapped { owner: Account fuses: String expiryDate: String }
+type NameUnwrapped { owner: Account }
+type FusesSet { fuses: String }
+type ExpiryExtended { expiryDate: String }
+type NameRegistered { registrant: Account expiryDate: String }
+type NameRenewed { expiryDate: String }
+type NameTransferred { newOwner: Account }
+type AddrChanged { addr: Account }
+type MulticoinAddrChanged { coinType: String addr: String }
+type NameChanged { name: String id: String! }
+type AbiChanged { contentType: String }
+type PubkeyChanged { x: String y: String }
+type TextChanged { key: String value: String }
+type ContenthashChanged { hash: String }
+type InterfaceChanged { interfaceID: String implementer: String }
+type AuthorisationChanged { owner: String target: String isAuthorized: Boolean }
+type VersionChanged { version: String }

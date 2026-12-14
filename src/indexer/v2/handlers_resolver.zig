@@ -16,11 +16,6 @@ const dns = @import("../../utils/dns.zig");
 /// Handle legacy AddrChanged event (2017 Public Resolver)
 /// AddrChanged(bytes32 indexed node, address a)
 /// Stores as coinType=60 (ETH) to match modern AddressChanged format
-///
-/// Storage idempotent; event emit suppressed to avoid double-counting against
-/// the paired `AddressChanged` event that modern resolvers (2018+) also emit
-/// for the same write. Legacy 2017 PublicResolver standalone AddrChanged
-/// writes lose the event row — accepted trade.
 pub fn handleLegacyAddrChanged(self: *Indexer, protocol: models.Protocol, resolver: Address, log: rpc.Log) !void {
     // topics[0] = event signature
     // topics[1] = indexed node (namehash)
@@ -55,6 +50,10 @@ pub fn handleLegacyAddrChanged(self: *Indexer, protocol: models.Protocol, resolv
         log.transaction_hash,
         try self.getBlockTimestamp(protocol, log.block_number, log.block_timestamp),
     );
+    if (protocol == .v1) {
+        const data = try std.fmt.allocPrint(self.allocator, "{{\"namehash\":\"{s}\",\"address\":\"{s}\"}}", .{ nh_hex_log, addr_hex });
+        try utils.emitEvent(self, protocol, log, .address_changed, self.getNameFromNamehash(namehash), namehash, data);
+    }
 }
 
 /// Handle legacy ContentChanged event (2017 Public Resolver)
@@ -352,92 +351,29 @@ pub fn handleTextChanged(self: *Indexer, protocol: models.Protocol, resolver: Ad
     try utils.emitEvent(self, protocol, log, .text_changed, domain_name, namehash, event_data);
 }
 
-/// Handle legacy TextChanged event (V1 LegacyPublicResolver, 2017)
-/// TextChanged(bytes32 indexed node, string indexed indexedKey, string value)
-///
-/// Differs from the modern 4-arg variant: the non-indexed payload is just
-/// `(string value)` — there is no separate plaintext `key`, only the
-/// keccak-hashed key in topic[1]/topic[2]. Without the plaintext key we
-/// store using the hashed key hex as a placeholder so the event row is
-/// recoverable; V2 resolvers always emit the 4-arg variant so this path is
-/// V1-only.
+/// The three-argument TextChanged repeats indexedKey in plaintext, without a value.
 pub fn handleLegacyTextChanged(self: *Indexer, protocol: models.Protocol, resolver: Address, log: rpc.Log) !void {
-    // topics[0] = event signature
-    // topics[1] = indexed node (namehash)
-    // topics[2] = indexed hashed key (keccak256 of the plaintext key)
-    if (log.topics.len < 2) return error.InvalidTopicCount;
+    if (log.topics.len < 3) return error.InvalidTopicCount;
     var namehash = log.topics[1];
-
-    // Non-indexed payload for the 3-arg variant: (string value) only.
-    const data_values = try abi.decodeValues(log.data, &.{.string}, self.allocator);
-    defer abi.freeValues(data_values, self.allocator);
-    const value = data_values[0].string;
-
+    const values = try abi.decodeValues(log.data, &.{.string}, self.allocator);
+    defer abi.freeValues(values, self.allocator);
+    var indexed_key: [32]u8 = undefined;
+    std.crypto.hash.sha3.Keccak256.hash(values[0].string, &indexed_key, .{});
+    if (!std.mem.eql(u8, &indexed_key, &log.topics[2].bytes)) return error.AbiPayloadMismatch;
+    const key = try stripNulls(self.allocator, values[0].string);
+    defer self.allocator.free(key);
+    unicode.validateString(key) catch return;
     if (!try utils.resolveNamehash(self, protocol, &namehash, resolver, "TextChanged (legacy)")) return;
 
-    // Use the hashed indexed key as the storage key (prefixed to mark it as
-    // hashed-only — we don't have the plaintext from this event variant).
-    const key_storage: []u8 = blk: {
-        if (log.topics.len >= 3) {
-            const hashed_hex = try log.topics[2].toHex(self.allocator);
-            defer self.allocator.free(hashed_hex);
-            break :blk try std.fmt.allocPrint(self.allocator, "hashed:0x{s}", .{hashed_hex});
-        } else {
-            break :blk try self.allocator.dupe(u8, "hashed:unknown");
-        }
-    };
-    defer self.allocator.free(key_storage);
-
-    // Same order as the modern handler: strip NULs first, then validate; an
-    // unusable value clears the (hashed) key rather than dropping the event.
-    const clean_value = try stripNulls(self.allocator, value);
-    defer self.allocator.free(clean_value);
-    const value_ok = blk: {
-        unicode.validateString(clean_value) catch |err| {
-            var tx_buf: [66]u8 = undefined;
-            std.log.warn("TextChanged (legacy) value rejected ({any}) at block {d} tx {s} log_index {d} — clearing key", .{ err, log.block_number, log.transaction_hash.toHexBuf(&tx_buf), log.log_index });
-            break :blk false;
-        };
-        break :blk true;
-    };
-    const effective_value: []const u8 = if (value_ok) clean_value else "";
-
-    if (effective_value.len == 0) {
-        self.database.deleteResolverText(protocol, namehash, resolver, key_storage) catch |err| {
-            std.log.warn("Failed to delete legacy resolver text: {}", .{err});
-        };
-    } else {
-        try self.database.storeResolverText(
-            namehash,
-            resolver,
-            key_storage,
-            effective_value,
-            protocol,
-            log.block_number,
-            log.transaction_hash,
-            try self.getBlockTimestamp(protocol, log.block_number, log.block_timestamp),
-        );
-    }
-
-    const nh_hex = try namehash.toHex(self.allocator);
-    defer self.allocator.free(nh_hex);
-    const resolver_hex = try resolver.toHex(self.allocator);
-    defer self.allocator.free(resolver_hex);
-
-    const escaped_key = try json_utils.escapeString(self.allocator, key_storage);
-    defer self.allocator.free(escaped_key);
-    const escaped_value = try json_utils.escapeString(self.allocator, effective_value);
-    defer self.allocator.free(escaped_value);
-
-    const event_data = try std.fmt.allocPrint(self.allocator, "{{\"namehash\":\"{s}\",\"resolver\":\"{s}\",\"key\":\"{s}\",\"value\":\"{s}\"}}", .{
-        nh_hex,
-        resolver_hex,
-        escaped_key,
-        escaped_value,
+    try self.database.storeResolverText(namehash, resolver, key, "", protocol, log.block_number, log.transaction_hash, try self.getBlockTimestamp(protocol, log.block_number, log.block_timestamp));
+    const escaped = try json_utils.escapeString(self.allocator, key);
+    defer self.allocator.free(escaped);
+    var nh_buf: [66]u8 = undefined;
+    var addr_buf: [42]u8 = undefined;
+    const event_data = try std.fmt.allocPrint(self.allocator, "{{\"namehash\":\"{s}\",\"resolver\":\"{s}\",\"key\":\"{s}\",\"value\":null}}", .{
+        namehash.toHexBuf(&nh_buf), resolver.toHexBuf(&addr_buf), escaped,
     });
-
-    const domain_name = self.getNameFromNamehash(namehash);
-    try utils.emitEvent(self, protocol, log, .text_changed, domain_name, namehash, event_data);
+    try utils.emitEvent(self, protocol, log, .text_changed, self.getNameFromNamehash(namehash), namehash, event_data);
 }
 
 /// Handle AuthorisationChanged event (V1 PublicResolver `Authorisable` mixin)

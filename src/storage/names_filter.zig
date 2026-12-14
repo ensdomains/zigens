@@ -9,6 +9,7 @@ const db_module = @import("database.zig");
 const Database = db_module.Database;
 const Query = db_module.Query;
 const models = @import("../types/models.zig");
+const Hash = @import("../types/hash.zig").Hash;
 const Address = @import("../types/address.zig").Address;
 const names_read = @import("names_read.zig");
 const names_common = @import("names_common.zig");
@@ -31,6 +32,7 @@ pub const NameSortField = enum {
     /// ens_fields.effectiveDomainExpiry by construction — one SQL source of truth.
     expiry_effective,
     registered_at,
+    label,
 
     pub fn toSql(self: NameSortField) []const u8 {
         return self.toSqlQualified("");
@@ -40,6 +42,7 @@ pub const NameSortField = enum {
         return switch (self) {
             .created_at => alias ++ "created_at",
             .name => alias ++ "name",
+            .label => alias ++ "label",
             .expiry => alias ++ "expiry",
             .expiry_effective => alias ++ "expiry_effective",
             .registered_at => alias ++ "registered_at",
@@ -95,6 +98,28 @@ fn appendNameScalarConditions(
     conditions: *std.ArrayList([]const u8),
     allocated_strings: *std.ArrayList([]const u8),
 ) !void {
+    if (filters.subgraph.parent != null) try conditions.append(db.allocator, "(parent_namehash = ?)");
+    if (filters.subgraph.parent_not != null) try conditions.append(db.allocator, "(parent_namehash != ?)");
+    if (filters.subgraph.labelhash != null) try conditions.append(db.allocator, "(label_hash = ?)");
+    if (filters.subgraph.registrant != null) try conditions.append(db.allocator, "registrant = ?");
+    if (filters.subgraph.registrant_not != null) try conditions.append(db.allocator, "registrant != ?");
+    if (filters.subgraph.wrappedOwner != null) try conditions.append(db.allocator, "(is_wrapped = 1 AND owner = ? AND NOT " ++ names_common.SQL_OWNER_LAPSED ++ ")");
+    if (filters.subgraph.resolver_not != null) try conditions.append(db.allocator, "(resolver != ?)");
+    if (filters.subgraph.name_gt != null) try conditions.append(db.allocator, "(name > ?)");
+    if (filters.subgraph.name_lt != null) try conditions.append(db.allocator, "(name < ?)");
+    if (filters.subgraph.labelName_gt != null) try conditions.append(db.allocator, "(label > ?)");
+    if (filters.subgraph.labelName_lt != null) try conditions.append(db.allocator, "(label < ?)");
+    if (filters.subgraph.id_gt != null) try conditions.append(db.allocator, "(namehash > ?)");
+    if (filters.subgraph.id_lt != null) try conditions.append(db.allocator, "(namehash < ?)");
+    if (filters.subgraph.createdAt_gt != null) try conditions.append(db.allocator, "(created_at > ?)");
+    if (filters.subgraph.createdAt_gte != null) try conditions.append(db.allocator, "(created_at >= ?)");
+    if (filters.subgraph.createdAt_lt != null) try conditions.append(db.allocator, "(created_at < ?)");
+    if (filters.subgraph.createdAt_lte != null) try conditions.append(db.allocator, "(created_at <= ?)");
+    if (filters.subgraph.expiryDate != null) try conditions.append(db.allocator, "(expiry_effective = ?)");
+    if (filters.subgraph.known_label) try conditions.append(db.allocator, "(label IS NOT NULL AND label != '' AND label NOT LIKE '[%]')");
+    if (filters.subgraph.has_registrant) try conditions.append(db.allocator, "registrant IS NOT NULL");
+    if (filters.subgraph.has_resolver) try conditions.append(db.allocator, "(resolver IS NOT NULL AND resolver != '0x0000000000000000000000000000000000000000')");
+    if (filters.subgraph.no_expiry) try conditions.append(db.allocator, "(expiry IS NULL OR expiry = 0)");
     if (filters.owner != null) {
         try conditions.append(db.allocator, "(owner = ? AND NOT " ++ names_common.SQL_OWNER_LAPSED ++ ")");
     }
@@ -182,7 +207,7 @@ fn appendNameScalarConditions(
     if (filters.expiry_date_lt != null) try conditions.append(db.allocator, "expiry_effective < ?");
     if (filters.expiry_date_lte != null) try conditions.append(db.allocator, "expiry_effective <= ?");
     if (filters.resolved_address != null) {
-        try conditions.append(db.allocator, "namehash IN (SELECT namehash FROM resolver_addresses WHERE address = ?)");
+        try conditions.append(db.allocator, "(resolver, namehash) IN (SELECT resolver, namehash FROM resolver_addresses WHERE address = ? AND coin_type = 60)");
     }
     if (filters.resolver != null) try conditions.append(db.allocator, "resolver = ?");
     if (filters.registry != null) try conditions.append(db.allocator, "registry = ?");
@@ -193,7 +218,7 @@ fn appendNameScalarConditions(
         try conditions.append(db.allocator, "EXISTS (SELECT 1 FROM registry_entries re WHERE re.protocol = names.protocol AND re.parent_registry = names.registry AND re.canonical_id = names.canonical_id AND re.subregistry = ?)");
     }
     if (filters.migrated) |m| {
-        try conditions.append(db.allocator, if (m) "migrated = 1" else "migrated = 0");
+        try conditions.append(db.allocator, if (m) "((protocol = 'v1' AND is_legacy = 0) OR (protocol != 'v1' AND migrated = 1))" else "((protocol = 'v1' AND is_legacy = 1) OR (protocol != 'v1' AND migrated = 0))");
     }
     if (filters.has_subdomains) |has_subs| {
         try conditions.append(db.allocator, if (has_subs)
@@ -267,6 +292,27 @@ fn bindNameFilters(q: *Query, filters: NameFilters) anyerror!void {
 /// Bind one node's scalar values in the same order `appendNameScalarConditions` appends.
 fn bindNameScalars(q: *Query, filters: NameFilters) !void {
     const now = zsys.timestamp();
+    if (filters.subgraph.parent) |v| try q.bindHash(v);
+    if (filters.subgraph.parent_not) |v| try q.bindHash(v);
+    if (filters.subgraph.labelhash) |v| try q.bindHash(v);
+    if (filters.subgraph.registrant) |v| try q.bindAddress(v);
+    if (filters.subgraph.registrant_not) |v| try q.bindAddress(v);
+    if (filters.subgraph.wrappedOwner) |v| {
+        try q.bindAddress(v);
+        try q.bindInt64(now);
+    }
+    if (filters.subgraph.resolver_not) |v| try q.bindAddress(v);
+    if (filters.subgraph.name_gt) |v| try q.bindText(v);
+    if (filters.subgraph.name_lt) |v| try q.bindText(v);
+    if (filters.subgraph.labelName_gt) |v| try q.bindText(v);
+    if (filters.subgraph.labelName_lt) |v| try q.bindText(v);
+    if (filters.subgraph.id_gt) |v| try q.bindHash(v);
+    if (filters.subgraph.id_lt) |v| try q.bindHash(v);
+    if (filters.subgraph.createdAt_gt) |v| try q.bindInt64(v);
+    if (filters.subgraph.createdAt_gte) |v| try q.bindInt64(v);
+    if (filters.subgraph.createdAt_lt) |v| try q.bindInt64(v);
+    if (filters.subgraph.createdAt_lte) |v| try q.bindInt64(v);
+    if (filters.subgraph.expiryDate) |v| try q.bindInt64(v);
     if (filters.owner) |o| {
         try q.bindAddress(o);
         try q.bindInt64(now);
@@ -409,7 +455,33 @@ pub fn getAllNames(db: *Database, owner: ?Address, skip: u32, limit: u32) ![]mod
 }
 
 /// Filter options for querying names
+pub const SubgraphFilter = struct {
+    parent: ?Hash = null,
+    parent_not: ?Hash = null,
+    labelhash: ?Hash = null,
+    registrant: ?Address = null,
+    registrant_not: ?Address = null,
+    wrappedOwner: ?Address = null,
+    resolver_not: ?Address = null,
+    name_gt: ?[]const u8 = null,
+    name_lt: ?[]const u8 = null,
+    labelName_gt: ?[]const u8 = null,
+    labelName_lt: ?[]const u8 = null,
+    id_gt: ?Hash = null,
+    id_lt: ?Hash = null,
+    createdAt_gt: ?i64 = null,
+    createdAt_gte: ?i64 = null,
+    createdAt_lt: ?i64 = null,
+    createdAt_lte: ?i64 = null,
+    expiryDate: ?i64 = null,
+    known_label: bool = false,
+    has_registrant: bool = false,
+    has_resolver: bool = false,
+    no_expiry: bool = false,
+};
+
 pub const NameFilters = struct {
+    subgraph: SubgraphFilter = .{},
     // Grace-aware expiry comparisons (subgraph `expiryDate_*`; see the CASE in
     // the condition builder). Distinct from the bare `expiry_*` slots.
     expiry_date_gt: ?i64 = null,
@@ -576,7 +648,7 @@ pub const KeysetResult = struct {
 
 fn bindKeysetValue(q: *Query, sort_field: NameSortField, value: []const u8) !void {
     switch (sort_field) {
-        .name => try q.bindText(value),
+        .name, .label => try q.bindText(value),
         // created_at / expiry / expiry_effective / registered_at are integer columns;
         // bind as int so the comparison is numeric (and valid on Postgres, which won't
         // coerce a text bind against an integer column).
