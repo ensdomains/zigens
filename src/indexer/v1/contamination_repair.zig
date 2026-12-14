@@ -22,6 +22,7 @@ const reorg_undo = @import("../../storage/reorg_undo.zig");
 const Indexer = @import("../indexer.zig").Indexer;
 const indexing = @import("indexing.zig");
 const backfill = @import("backfill.zig");
+const memstat = @import("../../utils/memstat.zig");
 
 pub const TASK = "v1_v2_contamination_repair";
 
@@ -54,7 +55,20 @@ pub fn runOnBoot(self: *Indexer) void {
     };
 }
 
+pub const Options = struct {
+    /// Most stored logs replayed at once. Past block 26.3M on mainnet a 10k-block
+    /// window holds up to 2.5M of them (mass V1 re-registrations), ~1.5 GB loaded.
+    window_rows: usize = 100_000,
+    /// Replay only [from, to], report each stage's time and the peak memory, then
+    /// roll everything back: a measurement on a copy, never a repair.
+    test_range: ?[2]u64 = null,
+};
+
 pub fn run(self: *Indexer) !Outcome {
+    return runWith(self, .{});
+}
+
+pub fn runWith(self: *Indexer, opts: Options) !Outcome {
     const db = self.database;
     if (try isDone(db)) {
         std.log.info("V1 contamination repair already completed, skipping", .{});
@@ -65,13 +79,9 @@ pub fn run(self: *Indexer) !Outcome {
     defer schema.restoreStatementTimeout(db, prev_timeout);
 
     const started = zsys.milliTimestamp();
+    var stage_started = started;
     try db.beginTransaction();
-    errdefer {
-        db.rollbackTransaction();
-        self.write_buffer.active = false;
-        self.write_buffer.reset();
-        self.pending_wrapper_renewals.clearRetainingCapacity();
-    }
+    errdefer discard(self);
 
     // Autovacuum never analyzes temporary tables; without statistics Postgres
     // plans every join against them as a full scan of the 50M-row events table.
@@ -101,6 +111,7 @@ pub fn run(self: *Indexer) !Outcome {
         return outcome;
     }
     std.log.info("V1 contamination repair: {d} names to rebuild, {d} V2-only resolvers to drop", .{ outcome.affected, outcome.v2_resolvers });
+    stage(&stage_started, "setup");
 
     var arena = std.heap.ArenaAllocator.init(self.allocator);
     defer arena.deinit();
@@ -109,15 +120,27 @@ pub fn run(self: *Indexer) !Outcome {
 
     try purge(self);
     std.log.info("V1 contamination repair: V2 data purged, replaying V1 logs of the affected names", .{});
+    stage(&stage_started, "purge");
 
-    outcome.replayed_logs = try replayAffected(self, &sets);
+    outcome.replayed_logs = try replayAffected(self, &sets, opts);
+    stage(&stage_started, "replay");
     _ = try backfill.preMigrationPass(self, " AND t.namehash IN (SELECT namehash FROM repair_affected)");
     try db.exec("DELETE FROM names WHERE protocol = 'v1' AND (is_alias = 1 OR registry IN (SELECT address FROM repair_v2_contracts))");
+    stage(&stage_started, "pre-migration pass");
 
     outcome.without_row = try count(db,
         \\SELECT COUNT(*) FROM repair_affected a
         \\WHERE NOT EXISTS (SELECT 1 FROM names n WHERE n.protocol = 'v1' AND n.namehash = a.namehash)
     );
+    if (opts.test_range) |r| {
+        discard(self);
+        self.clearKnownResolverCache();
+        self.pending_resolver_backfills.clearRetainingCapacity();
+        std.log.info("V1 contamination repair TEST of blocks {d}-{d} rolled back: {d} logs replayed, {d} affected names without a row, {d}s total, peak memory {d} MB", .{
+            r[0], r[1], outcome.replayed_logs, outcome.without_row, @divFloor(zsys.milliTimestamp() - started, 1000), (memstat.peakBytes() orelse 0) / (1024 * 1024),
+        });
+        return outcome;
+    }
     try dropScratch(db);
     try markDone(db, outcome.affected);
     try db.commitTransaction();
@@ -128,6 +151,19 @@ pub fn run(self: *Indexer) !Outcome {
         outcome.affected, outcome.replayed_logs, outcome.without_row, outcome.v2_resolvers, @divFloor(zsys.milliTimestamp() - started, 1000),
     });
     return outcome;
+}
+
+fn discard(self: *Indexer) void {
+    self.database.rollbackTransaction();
+    self.write_buffer.active = false;
+    self.write_buffer.reset();
+    self.pending_wrapper_renewals.clearRetainingCapacity();
+}
+
+fn stage(since: *i64, comptime name: []const u8) void {
+    const now = zsys.milliTimestamp();
+    std.log.info("V1 contamination repair: " ++ name ++ " took {d}s (peak memory {d} MB)", .{ @divFloor(now - since.*, 1000), (memstat.peakBytes() orelse 0) / (1024 * 1024) });
+    since.* = now;
 }
 
 fn createScratch(db: *Database) !void {
@@ -343,8 +379,12 @@ const MatchSets = struct {
     }
 };
 
-fn replayAffected(self: *Indexer, sets: *const MatchSets) !u64 {
-    const span = (try raw_logs.blockSpan(self.database, .v1)) orelse return 0;
+fn replayAffected(self: *Indexer, sets: *const MatchSets, opts: Options) !u64 {
+    var span = (try raw_logs.blockSpan(self.database, .v1)) orelse return 0;
+    if (opts.test_range) |r| {
+        span = .{ @max(span[0], r[0]), @min(span[1], r[1]) };
+        if (span[0] > span[1]) return 0;
+    }
     self.replaying_raw_logs = true;
     defer self.replaying_raw_logs = false;
     const prev_arm = self.reorg_arm;
@@ -352,12 +392,21 @@ fn replayAffected(self: *Indexer, sets: *const MatchSets) !u64 {
     defer self.reorg_arm = prev_arm;
 
     const window = @max(1, self.config.batch_size);
+    const rows_cap = @max(1, opts.window_rows);
     var replayed: u64 = 0;
     var windows: u64 = 0;
     var from = span[0];
     while (from <= span[1]) {
         const to = @min(from + window - 1, span[1]);
-        replayed += try replayWindow(self, sets, from, to);
+        try dropV2ResolverLogs(self.database, from, to);
+        // A dense window is replayed in block-aligned slices of at most rows_cap
+        // logs, the way the live sync shrinks its chunks; a block is never split.
+        var slice_from = from;
+        while (slice_from <= to) {
+            const slice = try replaySlice(self, sets, slice_from, to, rows_cap);
+            replayed += slice.hits;
+            slice_from = slice.next;
+        }
         windows += 1;
         if (windows % 200 == 0 or to == span[1]) {
             std.log.info("V1 contamination repair: replayed through block {d}, {d} logs", .{ to, replayed });
@@ -367,20 +416,40 @@ fn replayAffected(self: *Indexer, sets: *const MatchSets) !u64 {
     return replayed;
 }
 
-fn replayWindow(self: *Indexer, sets: *const MatchSets, from: u64, to: u64) !u64 {
+fn dropV2ResolverLogs(db: *Database, from: u64, to: u64) !void {
+    var q = try Query.init(db, "DELETE FROM raw_logs WHERE protocol = 'v1' AND block_number >= ? AND block_number <= ? AND source = 'resolver' AND address IN (SELECT address FROM repair_v2_resolvers)");
+    defer q.deinit();
+    try q.bindInt64(@intCast(from));
+    try q.bindInt64(@intCast(to));
+    try q.exec();
+}
+
+/// Replays the stored logs of whole blocks from `from` on, up to `cap` of them
+/// (or one block's worth, if a single block holds more), and returns the block
+/// to continue from.
+fn replaySlice(self: *Indexer, sets: *const MatchSets, from: u64, to: u64, cap: usize) !struct { hits: u64, next: u64 } {
     var arena = std.heap.ArenaAllocator.init(self.allocator);
     defer arena.deinit();
     defer self.clearBlockTimestampCache();
     const a = arena.allocator();
-    const rows = try raw_logs.loadRangeExcept(self.database, a, .v1, from, to, .resolver);
-    {
-        var q = try Query.init(self.database, "DELETE FROM raw_logs WHERE protocol = 'v1' AND block_number >= ? AND block_number <= ? AND source = 'resolver' AND address IN (SELECT address FROM repair_v2_resolvers)");
-        defer q.deinit();
-        try q.bindInt64(@intCast(from));
-        try q.bindInt64(@intCast(to));
-        try q.exec();
+    var rows = try raw_logs.loadRangeLimit(self.database, a, .v1, from, to, .resolver, cap + 1);
+    var next = to + 1;
+    if (rows.len > cap) {
+        const cut_block = rows[cap].log.block_number;
+        if (cut_block == rows[0].log.block_number) {
+            rows = try raw_logs.loadRangeExcept(self.database, a, .v1, cut_block, cut_block, .resolver);
+            next = cut_block + 1;
+        } else {
+            var end = cap;
+            while (rows[end - 1].log.block_number == cut_block) end -= 1;
+            rows = rows[0..end];
+            next = cut_block;
+        }
     }
+    return .{ .hits = try dispatchMatching(self, sets, a, rows), .next = next };
+}
 
+fn dispatchMatching(self: *Indexer, sets: *const MatchSets, a: std.mem.Allocator, rows: []const raw_logs.Row) !u64 {
     var lists: [std.meta.fields(raw_logs.Source).len]std.ArrayList(rpc.Log) = @splat(.empty);
     var hits: u64 = 0;
     for (rows) |row| {
