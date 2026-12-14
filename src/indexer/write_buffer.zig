@@ -183,10 +183,7 @@ pub const WriteBuffer = struct {
         /// NameWrapper.renew via a wrapped controller; flushed last, through the guarded
         /// names_storage.updateV1WrapperRenewal.
         wrapper_renewal: ?u64 = null,
-        /// Set when a V1 token is transferred to a migration controller. Carries
-        /// the new owner (the controller address) so the flush can apply both
-        /// `owner=controller` and `migrated=true` in a single statement.
-        migrated_to: ?Address = null,
+        migrated: bool = false,
 
         const WrapperState = struct {
             fuses: u32,
@@ -364,22 +361,16 @@ pub const WriteBuffer = struct {
         }
     }
 
-    /// Buffer a V1→V2 migration: sets `owner=controller` and `migrated=true`.
-    /// If the name was INSERT'd this chunk (rare for migrations), updates the
-    /// buffered record in-place; otherwise records pending update.
     pub fn markNameMigrated(self: *WriteBuffer, protocol: models.Protocol, namehash: Hash, controller: Address) !void {
-        const key = nameKey(protocol, namehash);
-        const gop = try self.names.getOrPut(key);
-
-        if (gop.found_existing) {
-            if (gop.value_ptr.is_new) {
-                gop.value_ptr.record.?.owner = controller;
-                gop.value_ptr.record.?.migrated = true;
-            } else {
-                gop.value_ptr.migrated_to = controller;
-            }
+        const gop = try self.names.getOrPut(nameKey(protocol, namehash));
+        if (!gop.found_existing) gop.value_ptr.* = .{ .is_new = false };
+        const bn = gop.value_ptr;
+        if (bn.is_new) {
+            bn.record.?.owner = controller;
+            bn.record.?.migrated = true;
         } else {
-            gop.value_ptr.* = .{ .is_new = false, .migrated_to = controller };
+            bn.owner = controller;
+            bn.migrated = true;
         }
     }
 
@@ -830,7 +821,7 @@ pub const WriteBuffer = struct {
                 // Apply individual updates to existing DB record
                 const namehash = Hash{ .bytes = entry.key_ptr.namehash };
                 const key_protocol = entry.key_ptr.protocol;
-                const batched_only = bn.migrated_to == null and bn.wrapper_state == null and
+                const batched_only = !bn.migrated and bn.wrapper_state == null and
                     !bn.unwrap and bn.fuses_update == null and bn.wrapper_expiry_update == null and
                     bn.wrapper_renewal == null and (bn.owner != null or bn.registrant != null or bn.resolver != null or bn.expiry != null);
                 if (batched_only) {
@@ -858,16 +849,13 @@ pub const WriteBuffer = struct {
                     op_count[2] += 1;
                 }
 
-                // Migration takes precedence over plain owner update — it sets
-                // both `owner` and `migrated=true` in one statement.
-                if (bn.migrated_to) |controller| {
+                if (bn.owner) |owner| {
                     const t0 = zsys.nanoTimestamp();
-                    try names_storage.markNameMigrated(db, namehash, controller);
-                    op_ns[3] += zsys.nanoTimestamp() - t0;
-                    op_count[3] += 1;
-                } else if (bn.owner) |owner| {
-                    const t0 = zsys.nanoTimestamp();
-                    try names_storage.updateNameOwner(db, key_protocol, namehash, owner);
+                    if (bn.migrated) {
+                        try names_storage.markNameMigrated(db, namehash, owner);
+                    } else {
+                        try names_storage.updateNameOwner(db, key_protocol, namehash, owner);
+                    }
                     op_ns[3] += zsys.nanoTimestamp() - t0;
                     op_count[3] += 1;
                 }

@@ -2158,6 +2158,52 @@ test "a .eth 2LD NewOwner moves the owner and an ERC721 Transfer only the regist
     }
 }
 
+test "V1 unlocked migration keeps the final registry owner and the migration flag in one chunk" {
+    const C = ChainOrderFixture;
+    const F = C.F;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    var database = try F.db_mod.Database.init(a, ":memory:");
+    defer database.deinit();
+    var idx = try F.indexer(a, threaded.io(), &database);
+    defer idx.deinit();
+    const c = idx.config.v1_contracts;
+    const sigs = F.abi.EventSignatures;
+    const eth = try F.hash_mod.namehash(a, "eth");
+    const label = try F.hash_mod.keccak256(a, "v1rtl");
+    const node = try F.hash_mod.namehash(a, "v1rtl.eth");
+    const user = try F.Address.fromHex("0x1111111111111111111111111111111111111111");
+    const controller = c.unlocked_migration_controller;
+    const locker = try F.Address.fromHex("0xda021a2c1c2f99574d861ef8c6fa745851beb7f6");
+    const block = 26_282_920;
+
+    try idx.rainbow_cache.put(label.bytes, try a.dupe(u8, "v1rtl"));
+    var registered = [_]C.rpc.Log{
+        C.logAt(c.base_registrar, try a.dupe(F.Hash, &.{ sigs.base_registrar_name_registered_hash, label, C.addrTopic(user) }), try C.word(a, 1_979_130_095), block - 1, 0),
+    };
+    try C.dispatchChunk(&idx, &database, .{ .controller = &.{}, .base_registrar = &registered, .registry = &.{}, .name_wrapper = &.{}, .reverse_registrar = &.{} });
+
+    var base = [_]C.rpc.Log{
+        C.logAt(c.base_registrar, try a.dupe(F.Hash, &.{ sigs.erc721_transfer_hash, C.addrTopic(user), C.addrTopic(controller), label }), try a.alloc(u8, 0), block, 1260),
+        C.logAt(c.base_registrar, try a.dupe(F.Hash, &.{ sigs.erc721_transfer_hash, C.addrTopic(controller), C.addrTopic(locker), label }), try a.alloc(u8, 0), block, 1264),
+    };
+    var registry = [_]C.rpc.Log{
+        C.logAt(c.ens_registry, try a.dupe(F.Hash, &.{ sigs.new_owner_hash, eth, label }), try F.addressWord(a, controller), block, 1261),
+        C.logAt(c.ens_registry, try a.dupe(F.Hash, &.{ sigs.registry_transfer_hash, node }), try F.addressWord(a, locker), block, 1262),
+        C.logAt(c.ens_registry, try a.dupe(F.Hash, &.{ sigs.new_resolver_hash, node }), try F.addressWord(a, F.Address.zero), block, 1263),
+    };
+    try C.dispatchChunk(&idx, &database, .{ .controller = &.{}, .base_registrar = &base, .registry = &registry, .name_wrapper = &.{}, .reverse_registrar = &.{} });
+
+    var row = try F.row(&database, node);
+    defer row.deinit(database.allocator);
+    try std.testing.expect(row.migrated);
+    try std.testing.expect(row.registrant.eql(locker));
+    try std.testing.expect(row.owner.eql(locker));
+}
+
 test "relinkMigratedV2Names links an unlocked migration without carrying wrapper state" {
     const F = SharedDbFixture;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
