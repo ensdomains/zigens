@@ -179,6 +179,23 @@ pub fn getContractAddresses(network: Network) !ContractAddresses {
     };
 }
 
+pub const RegistryRoleVersion = enum { legacy, root_only_renew };
+
+const sepolia_root_only_renew_block = 12287093;
+
+/// Select the RegistryRolesLib revision used when the grant was indexed.
+pub fn registryRoleVersion(chain_id: u64, block: u64) RegistryRoleVersion {
+    if (chain_id == Network.sepolia.chainId() and block >= sepolia_root_only_renew_block)
+        return .root_only_renew;
+    return .legacy;
+}
+
+test "registry role revision follows the deployment boundary" {
+    try std.testing.expectEqual(.legacy, registryRoleVersion(Network.mainnet.chainId(), 26105294));
+    try std.testing.expectEqual(.legacy, registryRoleVersion(Network.sepolia.chainId(), 12287092));
+    try std.testing.expectEqual(.root_only_renew, registryRoleVersion(Network.sepolia.chainId(), 12287093));
+}
+
 fn sepoliaAddresses() ContractAddresses {
     return .{
         // Temporary Registrar (LegacyETHRegistrarController)
@@ -213,7 +230,7 @@ fn sepoliaAddresses() ContractAddresses {
 
         // Preserve V1 history across V2 redeploys. LabelStore was deployed first.
         .v1_deployment_block = 11820289,
-        .v2_deployment_block = 12287093,
+        .v2_deployment_block = sepolia_root_only_renew_block,
 
         // Historical markers (not applicable for testnets)
         .temp_registrar_start_block = 0,

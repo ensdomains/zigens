@@ -18,6 +18,7 @@ const builders = @import("../builders/builders.zig");
 const json_utils = common.json_utils;
 const domain_resolvers = @import("domain.zig");
 const eac_roles = @import("../eac_roles.zig");
+const contracts = @import("../../contracts.zig");
 
 /// Parse protocol argument from field (defaults to v2).
 /// Surfaces invalid protocol values as `error.InvalidProtocol` rather than silently
@@ -78,11 +79,7 @@ pub fn resolveRoles(ctx: parser.ExecutionContext, field: *const parser.Field) !p
 
     for (roles, 0..) |*role, i| {
         if (i > 0) try json.appendSlice(allocator, ",");
-        const handler = FieldHandler{
-            .handleFn = handleEACRoleField,
-            .context = @ptrCast(@constCast(role)),
-        };
-        const role_json = try buildJsonWithFields(allocator, field.selections, handler);
+        const role_json = try buildRoleJson(allocator, field.selections, role, database.chain_id);
         defer allocator.free(role_json);
         try json.appendSlice(allocator, role_json);
     }
@@ -257,12 +254,7 @@ pub fn resolveRolesConnection(ctx: parser.ExecutionContext, field: *const parser
         try json.appendSlice(allocator, cursor);
         try json.appendSlice(allocator, "\",\"node\":");
 
-        // Build role JSON using the existing field handler
-        const handler = FieldHandler{
-            .handleFn = handleEACRoleField,
-            .context = @ptrCast(@constCast(role)),
-        };
-        const role_json = try buildJsonWithFields(allocator, node_selections, handler);
+        const role_json = try buildRoleJson(allocator, node_selections, role, database.chain_id);
         defer allocator.free(role_json);
         try json.appendSlice(allocator, role_json);
 
@@ -748,11 +740,7 @@ fn buildResolverJson(
             try json.appendSlice(allocator, "\":[");
             for (role_list, 0..) |*role, i| {
                 if (i > 0) try json.appendSlice(allocator, ",");
-                const handler = FieldHandler{
-                    .handleFn = handleEACRoleField,
-                    .context = @ptrCast(@constCast(role)),
-                };
-                const role_json = try buildJsonWithFields(allocator, sel.selections, handler);
+                const role_json = try buildRoleJson(allocator, sel.selections, role, database.chain_id);
                 defer allocator.free(role_json);
                 try json.appendSlice(allocator, role_json);
             }
@@ -957,9 +945,22 @@ fn handleNamedResourceField(ctx: *anyopaque, output_key: []const u8, field_name:
     return false;
 }
 
-/// EACRole field handler
+const RoleContext = struct {
+    role: *const models.EACRoleAssignment,
+    chain_id: u64,
+};
+
+fn buildRoleJson(allocator: std.mem.Allocator, selections: []const parser.Field, role: *const models.EACRoleAssignment, chain_id: u64) ![]u8 {
+    var context = RoleContext{ .role = role, .chain_id = chain_id };
+    return buildJsonWithFields(allocator, selections, .{
+        .handleFn = handleEACRoleField,
+        .context = &context,
+    });
+}
+
 fn handleEACRoleField(ctx: *anyopaque, output_key: []const u8, field_name: []const u8, writer: *std.Io.Writer, allocator: std.mem.Allocator) !bool {
-    const role: *const models.EACRoleAssignment = @ptrCast(@alignCast(ctx));
+    const context: *const RoleContext = @ptrCast(@alignCast(ctx));
+    const role = context.role;
 
     if (std.mem.eql(u8, field_name, "id")) {
         try writer.print("\"{s}\":\"{d}\"", .{ output_key, role.id });
@@ -985,7 +986,8 @@ fn handleEACRoleField(ctx: *anyopaque, output_key: []const u8, field_name: []con
         try writer.print("\"{s}\":\"{s}\"", .{ output_key, escaped });
         return true;
     } else if (std.mem.eql(u8, field_name, "permissions")) {
-        const perms = try eac_roles.decodeHex(allocator, role.role_bitmap, role.contract_kind);
+        const version = contracts.registryRoleVersion(context.chain_id, role.block_number);
+        const perms = try eac_roles.decodeAssignment(allocator, role.role_bitmap, role.contract_kind, version, role.resource);
         defer eac_roles.freePermissions(allocator, perms);
         try writer.print("\"{s}\":[", .{output_key});
         for (perms, 0..) |perm, i| {
@@ -1428,11 +1430,7 @@ fn writeRegistryRoles(
     try writer.print("\"{s}\":[", .{output_key});
     for (roles_list, 0..) |*role, i| {
         if (i > 0) try writer.writeAll(",");
-        const handler = FieldHandler{
-            .handleFn = handleEACRoleField,
-            .context = @ptrCast(@constCast(role)),
-        };
-        const role_json = try buildJsonWithFields(allocator, sel.selections, handler);
+        const role_json = try buildRoleJson(allocator, sel.selections, role, database.chain_id);
         defer allocator.free(role_json);
         try writer.writeAll(role_json);
     }
@@ -1800,11 +1798,7 @@ fn writeRegistryRoleConnection(
     for (items, 0..) |*role, i| {
         if (i > 0) try writer.writeAll(",");
         try writer.print("{{\"cursor\":\"{s}\",\"node\":", .{edge_cursors[i]});
-        const handler = FieldHandler{
-            .handleFn = handleEACRoleField,
-            .context = @ptrCast(@constCast(role)),
-        };
-        const role_json = try buildJsonWithFields(allocator, node_selections, handler);
+        const role_json = try buildRoleJson(allocator, node_selections, role, database.chain_id);
         defer allocator.free(role_json);
         try writer.writeAll(role_json);
         try writer.writeAll("}");
