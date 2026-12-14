@@ -10,10 +10,9 @@ const Database = db_module.Database;
 const Query = db_module.Query;
 const models = @import("../types/models.zig");
 const Address = @import("../types/address.zig").Address;
-const Hash = @import("../types/hash.zig").Hash;
+const names_read = @import("names_read.zig");
 const names_common = @import("names_common.zig");
 const zsys = @import("../utils/system.zig");
-const parseU256Hex = names_common.parseU256Hex;
 
 /// Order direction for queries
 pub const OrderDir = enum {
@@ -400,71 +399,9 @@ fn parseNameRows(q: *Query, allocator: std.mem.Allocator) ![]models.Name {
         names.deinit(allocator);
     }
     while (try q.step()) {
-        try names.append(allocator, try parseOneNameRow(q, allocator));
+        try names.append(allocator, try names_read.parseNameRowShort(q, allocator));
     }
     return names.toOwnedSlice(allocator);
-}
-
-/// Build one models.Name from the CURRENT row of `q` (columns 0..30 of the standard
-/// SELECT list). Does not call step(); the caller controls row iteration.
-fn parseOneNameRow(q: *Query, allocator: std.mem.Allocator) !models.Name {
-    {
-        // Column order: name(0), namehash(1), label(2), label_hash(3), parent_name(4), parent_namehash(5),
-        //               owner(6), resolver(7), registry(8), protocol(9), token_id(10),
-        //               canonical_id(11), token_version(12), expiry(13), registry_locked(14),
-        //               migrated(15), created_at(16), registered_at(17),
-        //               created_block(18), updated_at(19), updated_block(20),
-        //               is_reachable(21), unreachable_since(22)
-        const name_str = q.getTextSlice(0) orelse "";
-        const namehash_str = q.getTextSlice(1) orelse "";
-        const label_str = q.getTextSlice(2) orelse "";
-        const label_hash_str = q.getTextSlice(3) orelse "";
-        const parent_name_str = q.getTextSlice(4) orelse "";
-        const parent_namehash_str = q.getTextSlice(5) orelse "";
-        const owner_str = q.getTextSlice(6) orelse "";
-        const resolver_str = q.getTextSlice(7) orelse "";
-        const registry_str = q.getTextSlice(8) orelse "";
-        const protocol_str = q.getTextSlice(9) orelse models.Protocol.v2.toString();
-        const token_id_str = q.getTextSlice(10) orelse "0x0";
-        const canonical_id_str = q.getTextSlice(11) orelse "0x0";
-        const wrapper_fuses = if (q.getTextSlice(27)) |fuses| try allocator.dupe(u8, fuses) else null;
-        const v1_label_hash = if (q.getTextSlice(30)) |hash| try allocator.dupe(u8, hash) else null;
-
-        return .{
-            .name = try allocator.dupe(u8, name_str),
-            .namehash = try Hash.fromHex(namehash_str),
-            .label = try allocator.dupe(u8, label_str),
-            .label_hash = try Hash.fromHex(label_hash_str),
-            .parent_name = try allocator.dupe(u8, parent_name_str),
-            .parent_namehash = try Hash.fromHex(parent_namehash_str),
-            .owner = try Address.fromHex(owner_str),
-            .registrant = try Address.fromHex(owner_str), // Fallback
-            .resolver = try Address.fromHex(resolver_str),
-            .registry = try Address.fromHex(registry_str),
-            .protocol = try models.Protocol.fromString(protocol_str),
-            .token_id = try parseU256Hex(token_id_str),
-            .canonical_id = try parseU256Hex(canonical_id_str),
-            .token_version = @intCast(q.getInt64(12)),
-            .expiry = @bitCast(q.getInt64(13)),
-            .registry_locked = q.getBool(14),
-            .migrated = q.getBool(15),
-            .created_at = q.getInt64(16),
-            .registered_at = q.getOptionalInt64(17) orelse q.getInt64(16),
-            .created_block = @intCast(q.getInt64(18)),
-            .updated_at = q.getInt64(19),
-            .updated_block = @intCast(q.getInt64(20)),
-            .is_wrapped = q.getBool(26),
-            .wrapper_fuses = wrapper_fuses,
-            .wrapper_expiry = q.getOptionalInt64(28),
-            .is_v1_name = q.getBool(29),
-            .v1_label_hash = v1_label_hash,
-            .is_reachable = q.getBool(21),
-            .unreachable_since = q.getOptionalInt64(22),
-            .ttl = if (q.getOptionalInt64(23)) |t| @intCast(t) else null,
-            .is_legacy = q.getBool(24),
-            .is_normalized = q.getBool(25),
-        };
-    }
 }
 
 pub fn getAllNames(db: *Database, owner: ?Address, skip: u32, limit: u32) ![]models.Name {
@@ -601,13 +538,7 @@ pub fn getFilteredNames(db: *Database, filters: NameFilters, skip: u32, limit: u
     // primary keys — required so cursor pagination matches countRowsBeforeNamehash's
     // stable comparator. Without it, SQLite's tie-breaking is non-deterministic and pages
     // can duplicate or skip items.
-    const sql = try std.fmt.allocPrint(db.allocator,
-        \\SELECT name, namehash, label, label_hash, parent_name, parent_namehash, owner, resolver, registry, protocol,
-        \\       token_id, canonical_id, token_version, expiry, registry_locked, migrated,
-        \\       created_at, registered_at, created_block, updated_at, updated_block,
-        \\       is_reachable, unreachable_since, ttl, is_legacy, is_normalized, is_wrapped, wrapper_fuses, wrapper_expiry, is_v1_name, v1_label_hash
-        \\FROM names {s}ORDER BY {s} {s}, namehash {s} LIMIT ? OFFSET ?
-    , .{ where_clause.items, sort_field.toSql(), order_str, order_str });
+    const sql = try std.fmt.allocPrint(db.allocator, names_read.SQL_SELECT_NAMES_SHORT ++ " {s}ORDER BY {s} {s}, namehash {s} LIMIT ? OFFSET ?", .{ where_clause.items, sort_field.toSql(), order_str, order_str });
     defer db.allocator.free(sql);
 
     var q = try Query.initCached(db, sql);
@@ -699,9 +630,7 @@ pub fn getFilteredNamesKeyset(db: *Database, filters: NameFilters, anchor: ?Keys
         try where_clause.appendSlice(db.allocator, " ");
     }
 
-    // Extra trailing column `{s} AS _sortval` (index 31) so we can read each row's
-    // sort value without adding it to models.Name.
-    const sql = try std.fmt.allocPrint(db.allocator, "SELECT name, namehash, label, label_hash, parent_name, parent_namehash, owner, resolver, registry, protocol, token_id, canonical_id, token_version, expiry, registry_locked, migrated, created_at, registered_at, created_block, updated_at, updated_block, is_reachable, unreachable_since, ttl, is_legacy, is_normalized, is_wrapped, wrapper_fuses, wrapper_expiry, is_v1_name, v1_label_hash, CAST({s} AS TEXT) AS _sortval FROM names {s}ORDER BY {s} {s}, namehash {s} LIMIT ?", .{ sort_field.toSql(), where_clause.items, sort_field.toSql(), order_str, order_str });
+    const sql = try std.fmt.allocPrint(db.allocator, names_read.SQL_NAME_PROJECTION ++ ", CAST({s} AS TEXT) AS _sortval FROM names {s}ORDER BY {s} {s}, namehash {s} LIMIT ?", .{ sort_field.toSql(), where_clause.items, sort_field.toSql(), order_str, order_str });
     defer db.allocator.free(sql);
 
     var q = try Query.init(db, sql);
@@ -726,12 +655,12 @@ pub fn getFilteredNamesKeyset(db: *Database, filters: NameFilters, anchor: ?Keys
         sort_values.deinit(db.allocator);
     }
     while (try q.step()) {
-        const row = try parseOneNameRow(&q, db.allocator);
+        const row = try names_read.parseNameRowShort(&q, db.allocator);
         errdefer {
             var m = row;
             m.deinit(db.allocator);
         }
-        const sv = try db.allocator.dupe(u8, q.getTextSlice(31) orelse "");
+        const sv = try db.allocator.dupe(u8, q.getTextSlice(names_read.NAME_COLUMN_COUNT) orelse "");
         errdefer db.allocator.free(sv);
         try names.append(db.allocator, row);
         try sort_values.append(db.allocator, sv);
@@ -753,19 +682,11 @@ pub fn getAllNamesWithOrder(db: *Database, owner: ?Address, skip: u32, limit: u3
     // (namehash 0x000…0) is also excluded — see `appendNameFilterConditions`.
     // Use `getFilteredNames` with `include_unreachable = true` to override.
     const sql = if (owner != null)
-        try std.fmt.allocPrint(db.allocator,
-            \\SELECT name, namehash, label, label_hash, parent_name, parent_namehash, owner, resolver, registry, protocol,
-            \\       token_id, canonical_id, token_version, expiry, registry_locked, migrated,
-            \\       created_at, registered_at, created_block, updated_at, updated_block,
-            \\       is_reachable, unreachable_since, ttl, is_legacy, is_normalized, is_wrapped, wrapper_fuses, wrapper_expiry, is_v1_name, v1_label_hash
+        try std.fmt.allocPrint(db.allocator, names_read.SQL_NAME_PROJECTION ++ "\n" ++
             \\FROM names WHERE is_reachable = 1 AND is_normalized = 1 AND owner = ? AND NOT {s} AND namehash != '0x0000000000000000000000000000000000000000000000000000000000000000' AND NOT (names.protocol = 'v1' AND EXISTS (SELECT 1 FROM names v2twin WHERE v2twin.namehash = names.namehash AND v2twin.protocol = 'v2')) ORDER BY {s} {s}, namehash {s} LIMIT ? OFFSET ?
         , .{ names_common.SQL_OWNER_LAPSED, sort_field.toSql(), order_str, order_str })
     else
-        try std.fmt.allocPrint(db.allocator,
-            \\SELECT name, namehash, label, label_hash, parent_name, parent_namehash, owner, resolver, registry, protocol,
-            \\       token_id, canonical_id, token_version, expiry, registry_locked, migrated,
-            \\       created_at, registered_at, created_block, updated_at, updated_block,
-            \\       is_reachable, unreachable_since, ttl, is_legacy, is_normalized, is_wrapped, wrapper_fuses, wrapper_expiry, is_v1_name, v1_label_hash
+        try std.fmt.allocPrint(db.allocator, names_read.SQL_NAME_PROJECTION ++ "\n" ++
             \\FROM names WHERE is_reachable = 1 AND is_normalized = 1 AND namehash != '0x0000000000000000000000000000000000000000000000000000000000000000' AND NOT (names.protocol = 'v1' AND EXISTS (SELECT 1 FROM names v2twin WHERE v2twin.namehash = names.namehash AND v2twin.protocol = 'v2')) ORDER BY {s} {s}, namehash {s} LIMIT ? OFFSET ?
         , .{ sort_field.toSql(), order_str, order_str });
     defer db.allocator.free(sql);
@@ -806,11 +727,7 @@ pub fn getNamesByOwnersPage(db: *Database, owners: []const Address, skip: u32, l
 
         var sql: std.ArrayList(u8) = .empty;
         defer sql.deinit(db.allocator);
-        try sql.appendSlice(db.allocator,
-            \\SELECT name, namehash, label, label_hash, parent_name, parent_namehash, owner, resolver, registry, protocol,
-            \\       token_id, canonical_id, token_version, expiry, registry_locked, migrated,
-            \\       created_at, registered_at, created_block, updated_at, updated_block,
-            \\       is_reachable, unreachable_since, ttl, is_legacy, is_normalized, is_wrapped, wrapper_fuses, wrapper_expiry, is_v1_name, v1_label_hash
+        try sql.appendSlice(db.allocator, names_read.SQL_NAME_PROJECTION ++ "\n" ++
             \\FROM (
             \\  SELECT names.*, ROW_NUMBER() OVER (PARTITION BY owner ORDER BY created_at DESC, namehash DESC) AS rn
             \\  FROM names

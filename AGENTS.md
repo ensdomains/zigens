@@ -1,239 +1,135 @@
-# AGENTS.md - ENSv2 Indexer Development Guide
+# ZigENS development and operations
 
-This file provides guidelines for agentic coding agents working on this codebase.
+Zig 0.16, SQLite and PostgreSQL. Mainnet uses PostgreSQL. Start with `README.md`,
+`build.zig`, and the compose file **on the branch actually deployed**. Check
+the working tree and preserve unrelated changes.
 
-## Project Overview
+## Production boundaries
 
-ENSv2 Indexer is a high-performance Ethereum Name Service indexer written in Zig. It indexes both ENS V1 (legacy) and ENS V2 (new) contract events on Ethereum, provides a GraphQL API, and supports webhooks.
+- Get explicit approval for each merge, deployment, restart, or production data
+  change. Approval for a test on a copy does not authorize a production run.
+- During V1 work leave V2 slots, Postgres, PgDog, routing and RPC alone. The
+  host is shared: bound CPU, disk, memory, parallelism and RPC usage.
+- Check the active branch, compose, service, container ID, database, network
+  and checkpoint. A database named `*_repair` can be **live** after a cutover.
+  Confirm which database both the API and indexer use before choosing a test target.
+- Keep secrets in deployment environment variables. Never print or commit
+  connection strings, RPC keys or unfiltered environment dumps. Do not expose
+  host ports to debug an internal service.
 
-- **Language**: Zig 0.16.0+
-- **Database**: SQLite
-- **Build System**: Zig build
+## Build and test
 
-## Build Commands
-
-> **Newer host glibc note:** if `zig build` fails to *link* with
-> `fatal linker error: unhandled relocation type R_X86_64_PC64 ... crt1.o:.sframe`,
-> your system glibc/gcc CRT objects are too new for Zig's linker. Pin glibc to
-> the host version and re-point the system lib search path, e.g. for glibc 2.43:
-> `zig build <step> -Dtarget=native-native-gnu.2.43 --search-prefix /usr`
-> (`ldd --version` shows the version; `--search-prefix` lets it still find libsqlite3).
-
-```bash
-# Build all binaries
+```sh
 zig build
-
-# Run all tests
-zig build test
-
-# Run specific test steps
-zig build test-filters
-zig build test-events
-zig build test-storage
-zig build test-graphql
+zig build test                     # unit tests
+zig build test-indexer             # event dispatch, replay and indexing
+zig build test-storage             # storage fixtures
 zig build test-graphql-features
 zig build test-integration
-zig build test-apollo
-
-# Run a single test file
-zig test src/storage/names.zig
-zig test src/api/filter_test.zig
-
-# Run a specific test within a file
-zig test src/storage/names.zig --test-name-pattern "insertName"
-
-# Run the indexer
-zig build run-indexer
-
-# Run the API server
-zig build run-api
+zig build test-all --summary all   # SQLite CI suite, including conformance
 ```
 
-### Available Binaries
+For PostgreSQL, use a **disposable local `ensv2_test`** and set `DATABASE_URL`
+as in `.github/workflows/ci.yml`. Check `tests/helpers.zig` first: the fixture
+opens `ensv2_test` and drops and recreates its `public` schema per test.
 
-- `zig-out/bin/ensv2-indexer` - Combined V1+V2 indexer
-- `zig-out/bin/ensv2-indexer-v1` - V1-only indexer
-- `zig-out/bin/ensv2-indexer-v2` - V2-only indexer
-- `zig-out/bin/ensv2-api` - Standalone GraphQL API server
-- `zig-out/bin/rainbow-backfill` - Rainbow table label backfill tool
-
-## Code Style Guidelines
-
-### General Principles
-
-- **No comments** - Write self-documenting code instead. Only add comments for complex algorithms.
-- **Use `const` by default** - Only use `var` when mutation is required
-- **Error handling** - Use `try` for operations that should fail fast, `catch` for recoverable errors
-- **Memory** - Always free allocated memory in defer blocks
-
-### Naming Conventions
-
-- **Functions**: `camelCase` (e.g., `getDomainByName`, `insertRegistry`)
-- **Types/Structs**: `PascalCase` (e.g., `Address`, `Domain`, `Database`)
-- **Constants**: `SCREAMING_SNAKE_CASE` (e.g., `SQL_SELECT_NAMES`, `MAX_DEPTH`)
-- **Variables**: `camelCase` (e.g., `allocator`, `query_result`)
-- **File names**: `snake_case.zig` (e.g., `names.zig`, `address.zig`)
-
-### Imports
-
-```zig
-const std = @import("std");
-const testing = std.testing;
-const Database = @import("storage/database.zig").Database;
-const models = @import("types/models.zig");
-const Address = @import("types/address.zig").Address;
+```sh
+zig build test-pg -j1
+zig build test-storage-pg -j1
+zig build test-integration-pg -j1
 ```
 
-### Type Annotations
+- Reproduce the failure before fixing it. Make the regression test fail for the
+  right reason, then run the relevant suites and `zig fmt --check` on changed
+  Zig files. Report skipped checks and distinguish local results from CI.
+- `zig build` regenerates `src/api/introspection.json` and `schema/postgres/`.
+  Edit `schema.graphql`, `schema/schema.sql` or the generators in `tools/`;
+  review and commit generated changes. Check upgrades on existing data as well
+  as initialization on an empty database.
+- On newer glibc hosts, a linker error mentioning `crt1.o:.sframe` may need
+  the host glibc version from `ldd --version`, e.g.
+  `zig build test -Dtarget=native-native-gnu.2.43 --search-prefix /usr`.
 
-Always annotate function parameters with types and use explicit return types.
+## Correctness checks
 
-```zig
-pub fn getName(allocator: std.mem.Allocator, namehash: Hash) !?Name { ... }
-```
+- `src/indexer_v1_main.zig` and `src/indexer_v2_main.zig` must process only
+  their own contract groups, including past the other protocol's deployment
+  block. Test the combined indexer and same-namehash V1/V2 rows separately.
+  Scope reads, writes, conflict keys, caches and undo records by protocol.
+- Preserve chain order `(block_number, log_index)` across contract groups.
+  Compare live dispatch and stored-log replay for an existing row and a new
+  row, with events in one batch and across batch boundaries. Include a block
+  larger than the normal slice limit. Do not split a block or skip its tail.
+- For V1, distinguish registry owner, registrar token holder, wrapper owner
+  and migration status. A migration controller can be an intermediate owner.
+  A later registry transfer must win without clearing `migrated`. Never infer
+  ownership from the registrant alone.
+- For API changes compare `domain`, `domains`, cursor pages and account
+  listings against the **same row**, using different owner and registrant
+  addresses. Reuse projections and row decoders. Check cursor sort values.
+  Account for `Domain.expiryDate` grace, wrapped ownership and inherited
+  resolvers before comparing with raw storage or the chain.
+- For chain verification check the RPC chain ID first, pin calls to the
+  indexed block, and inspect transaction logs when values disagree. Include
+  unaffected names, migrated and wrapped names, and shared resolver records.
+  A successful transaction or completion marker alone does not prove parity.
 
-### Error Handling Patterns
+## Storage and code conventions
 
-```zig
-try someFunction();  // propagate errors
-const value = optional_value orelse default_value;  // optionals
-const result = maybeFails() catch handleError();  // recoverable
-```
+- Use `Query` with bound parameters, transactions, and the project's dialect
+  helpers. Follow `src/storage/names_read.zig` and `names_write.zig`.
+  Start storage functions that access `names` with `try db.namesBarrier();`
+  so pending V2 inserts land first. Only the flush writers themselves
+  (`names_write.insertNamesBatch`, `bulk_entities.*`) and DDL are exempt.
+- Test large timestamps, nulls, invalid labels and long untrusted text on
+  PostgreSQL. Check inferred parameter types in arithmetic and `CASE`.
+  Use the existing SHA-256 index conventions for unbounded unique keys.
+  Propagate SQL errors; do not keep writing after a transaction fails.
+- Prefer `const`, `try`, and explicit ownership. Use `defer`/`errdefer` for
+  cleanup. Follow nearby naming and allocation patterns. Comment only
+  non-obvious invariants. Put incident history and measurements in the PR.
 
-### Memory Management
+## Before any heavy query, repair, migration or backfill
 
-```zig
-defer allocator.free(buffer);
-defer file.close();
+1. Define the affected set, exclusions, expected counts, verification queries
+   and rollback path. Repair only damaged rows. Preserve shared resolvers and
+   unrelated protocols. Do not substitute a full resync for a targeted fix.
+2. Use a separate representative copy first. Verify the server version and
+   consult its PostgreSQL manual (mainnet: 18; check CI separately). Check
+   disk headroom, index definitions, statement timeouts and active writers.
+3. Before handing over a run, provide a reproducible `psql` preflight with
+   `ON_ERROR_STOP`, `\timing on`, the real candidate data, `ANALYZE` after
+   loading each temporary table, and plain `EXPLAIN` for **every** heavy
+   statement. Review the actual output. Inspect FK cascade indexes too.
+   Reject unexpected scans of `events`/`raw_logs`, repeated full scans and
+   unbounded per-row subplans. `EXPLAIN ANALYZE` executes the statement.
+4. Time the actual hot loop and flush on the copy, including dense ranges.
+   Measure peak memory and rollback behavior. Count database round trips:
+   a good plan for one row can still be slow millions of times. Put plans,
+   timings, sample sizes and remaining unknowns in the PR. Give estimates
+   only from measured throughput for comparable work.
+5. Compare before/after counts, missing rows, sampled projections, raw logs
+   and chain truth. Test reruns and rollback. Recheck the live plan and
+   preconditions before applying a verified correction. Stop on unexpected
+   counts, locks, errors or throughput. Preserve the previous database until
+   rollback is no longer needed. Retire incident-only tools after verification.
 
-var arena = std.heap.ArenaAllocator.init(allocator);
-defer arena.deinit();
-const arena_alloc = arena.allocator();
-```
+## Deploy and monitor
 
-### SQLite Patterns
-
-Use the `Query` abstraction for parameterized queries, check `sql_err` after C calls, and use transactions.
-
-Any storage function whose SQL reads or writes the `names` table must start with
-`try db.namesBarrier();` — the indexer buffers V2 name inserts during bulk sync and the
-barrier lands them before the statement runs. Only the flush writers themselves
-(`names_write.insertNamesBatch`, `bulk_entities.*`) and DDL are exempt.
-
-```zig
-const stmt = try db.prepare("SELECT * FROM names WHERE namehash = ?");
-defer stmt.finalize();
-var query = try stmt.query(allocator);
-defer query.deinit();
-while (try query.next()) |row| { ... }
-```
-
-### Operating a Postgres bulk sync (mainnet)
-
-Lessons from the 2026-12-12 V1 mainnet incident (a redeploy mid-sync put the indexer in a
-two-hour restart loop). Read this before restarting, redeploying, or "optimizing" a running sync.
-
-- **A restart is not free. Know what boot does against the database as it is now.**
-  `Database.init` runs `schema.migrate()` and `loadSchemaFiles()` on every start, against the
-  real state of the database, including indexes a bulk sync dropped or an operator dropped by
-  hand. Before restarting a running sync, read `src/storage/schema.zig` (`migrate`,
-  `convertPgTextIndexes`, `ensureCaughtUpIndexes`, `dropSyncIndexes`, `createSyncIndexes`) and
-  `src/indexer/sync_driver.zig` and work out what will execute. Estimate startup from that code
-  path, never from how long the previous deploy took. A Dokploy redeploy of a compose rebuilds
-  the image (6-8 min) and recreates every container in it, including the API.
-- **Do not restart a healthy sync for a change that can wait.** Batch code changes and env
-  changes (RPC key, tuning) into one restart, and prefer doing it at a checkpoint boundary or
-  after the sync reaches the head. A fix that only encodes what an operator already did by hand
-  does not need to ship mid-sync.
-- **`DATABASE_STATEMENT_TIMEOUT` applies to every statement, including `CREATE INDEX` and
-  anything `migrate()` runs.** The mainnet compose sets 3600 s. A statement cancelled in
-  `migrate()` (`ERROR 57014 canceling statement due to statement timeout`) fails the boot, the
-  container restarts, and the same statement starts again from zero: an unbounded loop. Any
-  index build that can exceed the timeout must lift it for the session (`SET statement_timeout
-  = 0`, restore afterwards), and every index build at mainnet size can.
-- **Index build costs at mainnet size (2026-12):** `names` is ~3.8 GB / 487k heap blocks,
-  `events` 28M+ rows. Hash indexes (`TEXT_INDEXES_PG`: `idx_names_name`, `idx_names_label`,
-  `idx_names_parent_name`, ...) build serially on one core, over an hour each, and the build
-  slows as the index grows. Postgres parallelises only B-tree, GIN and BRIN builds
-  (`max_parallel_maintenance_workers`, default 2). `createSyncIndexes` runs its statements one
-  after another on one connection: budget 2+ hours after the head is reached, and the
-  statement timeout applies there too.
-- **Diagnosing a silent startup.** Indexer at 0% CPU and ~1 MiB with no log line after
-  `Database: ...`, and Postgres pinned at exactly one core, means a serial index build. Ask the
-  operator to run, in the Postgres container:
-  `SELECT p.phase, p.blocks_done, p.blocks_total, now()-a.query_start AS running, left(a.query,80)
-  FROM pg_stat_progress_create_index p JOIN pg_stat_activity a USING (pid);`
-  Check the indexer log for `57014` before predicting when it finishes. Do not cancel the
-  statement: with the boot path as it was, that only restarts the same build.
-- **Killing the indexer does not kill its statement.** Postgres notices a vanished client only
-  at the next socket interaction, and `client_connection_check_interval` is 0 by default, so a
-  `CREATE INDEX` started by a container that was since removed keeps running (until its own
-  statement timeout) and keeps its `SHARE` lock on the table. The replacement container's
-  boot then blocks on the first write to that table (`wait_event_type = Lock`). Before and
-  after any restart, list the live statements with
-  `SELECT pid, state, wait_event_type, now()-query_start, left(query,90) FROM pg_stat_activity
-  WHERE datname = current_database() AND state <> 'idle' AND pid <> pg_backend_pid();`
-  and cancel orphans with `pg_cancel_backend(pid)`. Never redeploy while a build is running.
-- **When a bulk sync slows down, check index maintenance first:** `pg_stat_user_indexes`
-  (`idx_scan`) on `names` shows which indexes nothing reads during the sync. Writes to a table
-  with ~13 btrees are CPU-bound on the single Postgres backend; dropping the unread indexes
-  took the names flush from 15-36 s to 1-2 s per chunk. Anything dropped by hand must also be
-  on the bulk-mode drop list (`SYNC_DROP_INDEXES` / `dropSyncIndexes`) so the code and the
-  database agree, and must be in `createSyncIndexes` so it returns at the end.
-- **Verify Postgres behaviour against the manual for the version the compose runs
-  (`postgres:18`) before relying on it**: Context7 `/websites/postgresql` with `version: "18"`.
-  Things that were guessed wrong here: that index builds parallelise, that a startup estimate
-  could be extrapolated linearly, and that no timeout applied to DDL.
-- **Keep the operator informed with facts, not projections.** Give the state (what statement is
-  running, what the progress view says), the mechanism, and the floor of the remaining time.
-  Say when an earlier estimate was wrong and why. A check that is scheduled must actually run:
-  a timer killed by the shell is not a check.
-
-### Testing Patterns
-
-Test files in `tests/` or alongside source as `*_test.zig`. Use helpers from `tests/helpers.zig`.
-
-```zig
-test "insertName creates new name" {
-    const allocator = testing.allocator;
-    const database = try helpers.createTestDatabase(allocator);
-    defer helpers.destroyTestDatabase(allocator, database);
-    try database.insertName(...);
-}
-```
-
-### GraphQL API Development
-
-Schema in `schema.graphql`, introspection via `tools/generate_introspection.py`, resolvers in `src/api/resolvers/`, complexity limits in `src/lib/graphql/complexity.zig`.
-
-### Configuration
-
-Environment variables - see `.env.example`: `RPC_URL`, `NETWORK` (sepolia/mainnet), `DATABASE_PATH`, `API_PORT` (default 8080).
-
-### Project Structure
-
-```
-src/
-├── main.zig              # Entry point
-├── indexer_main.zig      # Indexer entry
-├── api_main.zig          # API entry
-├── config.zig            # Configuration
-├── types/                # Data types (address.zig, hash.zig, models.zig)
-├── storage/              # Database layer (names.zig, events.zig, resolvers.zig)
-├── rpc/                  # RPC client
-├── indexer/              # Event indexing
-├── api/                  # GraphQL API (server.zig, handler.zig, resolvers/)
-└── utils/                # Utilities (ens_normalize.zig, keccak.zig)
-tests/
-├── storage/              # Storage tests
-├── graphql/              # GraphQL tests
-├── integration.zig       # Integration tests
-└── helpers.zig           # Test utilities
-```
-
-### Useful Tools
-
-- `zig fmt` - Format code
-- `zig build test --summary all` - Verbose test output
-- `sqlite3` - Inspect database directly
-- `curl` - Test API endpoints
+- Do not restart a healthy sync for a change that can wait. Inspect
+  `src/storage/schema.zig` and `src/indexer/sync_driver.zig`: compare the
+  checkpoint gap with `SYNC_INDEX_MIN_GAP_BLOCKS`, check missing indexes
+  and account for boot migrations and end-of-sync work. Index builds are
+  subject to statement timeouts and can outlive their client.
+- Before a restart inspect `pg_stat_progress_create_index` and
+  `pg_stat_activity` for the target database. Do not redeploy over a build.
+  Confirm a backend is orphaned before requesting cancellation. Check
+  `pg_stat_user_indexes` and flush timings before changing bulk indexes.
+- After deployment confirm the **new** container ID and binary `--help`
+  before issuing commands. Older binaries may ignore unknown flags. Run
+  long jobs detached from `/app` with stdin closed and logs redirected.
+  Track the actual process, not just its shell job number.
+- Verify `/health`, `/ready`, `/status/api`, indexer logs and public GraphQL
+  results. Distinguish a running container, an in-flight batch, a committed
+  checkpoint and a caught-up index. Schedule real follow-up checks and
+  report their results, including any missed check or incorrect estimate.
