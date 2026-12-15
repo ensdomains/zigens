@@ -264,13 +264,12 @@ pub const Indexer = struct {
         };
     }
 
-    /// First block of a protocol's indexed range on this network: for V1 the
-    /// temporary-registrar start where that history exists, else the deployment
-    /// block. This is where a fresh database begins syncing (see indexProtocol).
+    /// Exclusive cursor for a fresh sync. V1 already uses cursor markers;
+    /// V2 records the first deployment block itself, which must be fetched.
     pub fn eraStart(cfg: config.Config, protocol: models.Protocol) u64 {
         return switch (protocol) {
             .v1 => if (cfg.v1_contracts.temp_registrar_start_block > 0) cfg.v1_contracts.temp_registrar_start_block else cfg.v1_contracts.v1_deployment_block,
-            .v2 => cfg.v2_contracts.v2_deployment_block,
+            .v2 => cfg.v2_contracts.v2_deployment_block -| 1,
         };
     }
 

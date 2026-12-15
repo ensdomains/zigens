@@ -94,7 +94,7 @@ fn syncGapWantsIndexDrop(self: *Indexer, protocols: []const models.Protocol, cli
             .v2 => self.config.v2_contracts.v2_deployment_block,
         };
         if (era == 0) continue; // protocol not deployed on this network
-        const synced = (self.database.getSyncState(protocol) catch null) orelse era;
+        const synced = (self.database.getSyncState(protocol) catch null) orelse Indexer.eraStart(self.config, protocol);
         if (head -| synced >= SYNC_INDEX_MIN_GAP_BLOCKS) return true;
     }
     std.log.info("Sync gap below {d} blocks for all protocols - keeping indexes (no bulk drop/rebuild cycle)", .{SYNC_INDEX_MIN_GAP_BLOCKS});
@@ -635,10 +635,11 @@ pub fn indexProtocol(self: *Indexer, protocol: models.Protocol, client: *rpc.Cli
     if (deployment_block == 0) return;
 
     // Get last synced block from database (resumability)
-    var last_synced = try self.database.getSyncState(protocol) orelse deployment_block;
+    const initial_cursor = Indexer.eraStart(self.config, protocol);
+    var last_synced = try self.database.getSyncState(protocol) orelse initial_cursor;
 
     // Entry reorg check: if the last-committed block no longer matches protocol, roll back.
-    if (last_synced > deployment_block) {
+    if (last_synced > initial_cursor) {
         if (!try self.verifyStoredBlockHash(protocol, client, last_synced)) {
             std.log.err("REORG DETECTED at block {d} on {s} (entry check)", .{ last_synced, protocol.toString() });
             last_synced = try self.rollbackToLastValidBlock(protocol, client, last_synced - 1);

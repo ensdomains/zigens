@@ -303,6 +303,20 @@ test "mainnet V1 controller seeds preserve removals on restart" {
     try std.testing.expectEqualSlices(@import("types/address.zig").Address, initial[1..], restarted);
 }
 
+test "fresh Sepolia V2 includes the LabelStore deployment block and excludes V1" {
+    const Indexer = @import("indexer/indexer.zig").Indexer;
+    const driver = @import("indexer/sync_driver.zig");
+    var cfg = try @import("config.zig").Config.fromEnv(std.testing.allocator);
+    defer cfg.deinit();
+    cfg.network = .sepolia;
+    cfg.v2_contracts = try @import("manifest.zig").loadManifest(std.testing.allocator, "manifests/sepolia.zon", .sepolia);
+    const c = cfg.v2_contracts;
+    const first = Indexer.eraStart(cfg, .v2) + 1;
+    try std.testing.expectEqual(12_287_093, first);
+    const phases = driver.rangePhases(.v2, c.v1_deployment_block, c.v1_end_block, c.v2_deployment_block, first, first);
+    try std.testing.expect(!phases.v1 and phases.v2);
+}
+
 test "Sepolia V1 starts at the legacy registry and stays isolated through V2 redeployments" {
     const Indexer = @import("indexer/indexer.zig").Indexer;
     const driver = @import("indexer/sync_driver.zig");
