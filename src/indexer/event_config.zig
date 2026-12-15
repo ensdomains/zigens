@@ -76,7 +76,7 @@ pub const ResolverEventConfig = struct {
     name: []const u8,
 };
 
-pub const RESOLVER_EVENTS = [_]ResolverEventConfig{
+pub const V1_RESOLVER_EVENTS = [_]ResolverEventConfig{
     // Legacy resolver events (2017 Public Resolver: 0x112234455c3a32fd11230c42e7bccd4a84e02010)
     .{ .event_hash = abi.EventSignatures.legacy_addr_changed_hash, .handler = Indexer.handleLegacyAddrChanged, .name = "AddrChanged (legacy)" },
     .{ .event_hash = abi.EventSignatures.legacy_content_changed_hash, .handler = Indexer.handleLegacyContentChanged, .name = "ContentChanged (legacy)" },
@@ -95,6 +95,11 @@ pub const RESOLVER_EVENTS = [_]ResolverEventConfig{
     .{ .event_hash = abi.EventSignatures.name_changed_hash, .handler = Indexer.handleNameChanged, .name = "NameChanged" },
     .{ .event_hash = abi.EventSignatures.interface_changed_hash, .handler = Indexer.handleInterfaceChanged, .name = "InterfaceChanged" },
     .{ .event_hash = abi.EventSignatures.version_changed_hash, .handler = Indexer.handleVersionChanged, .name = "VersionChanged" },
+};
+
+// An address can serve both protocols. V1 accepts the shared node-keyed
+// records above, not V2 permissions, aliases or record-model events.
+pub const RESOLVER_EVENTS = V1_RESOLVER_EVENTS ++ [_]ResolverEventConfig{
     .{ .event_hash = abi.EventSignatures.alias_changed_hash, .handler = Indexer.handleAliasChanged, .name = "AliasChanged" },
     .{ .event_hash = abi.EventSignatures.eac_roles_changed_hash, .handler = Indexer.handleResolverEACRolesChanged, .name = "EACRolesChanged" },
     .{ .event_hash = abi.EventSignatures.named_resource_hash, .handler = Indexer.handleNamedResource, .name = "NamedResource" },
@@ -117,6 +122,21 @@ pub const RESOLVER_EVENTS = [_]ResolverEventConfig{
     .{ .event_hash = abi.EventSignatures.resource_argument_hash, .handler = Indexer.handleResourceArgument, .name = "ResourceArgument" },
     .{ .event_hash = abi.EventSignatures.approval_updated_hash, .handler = Indexer.handleApprovalUpdated, .name = "ApprovalUpdated" },
 };
+
+const resolver_topics = blk: {
+    var hashes: [RESOLVER_EVENTS.len]Hash = undefined;
+    for (RESOLVER_EVENTS, 0..) |cfg, i| hashes[i] = cfg.event_hash;
+    break :blk hashes;
+};
+
+pub fn resolverTopics(protocol: models.Protocol) []const Hash {
+    return if (protocol == .v1) resolver_topics[0..V1_RESOLVER_EVENTS.len] else &resolver_topics;
+}
+
+pub fn acceptsResolverTopic(protocol: models.Protocol, sig: Hash) bool {
+    for (resolverTopics(protocol)) |topic| if (sig.eql(topic)) return true;
+    return false;
+}
 
 // ========================================================================
 // V1 EVENT CONFIGURATIONS (ENS V1 - Mainnet)

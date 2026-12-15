@@ -889,7 +889,7 @@ pub fn handleV1ERC721Transfer(self: *Indexer, protocol: models.Protocol, log: rp
     // (so the API can distinguish live V1 names from migrated ones) and emit a
     // distinct NameMigrated event so consumers don't conflate it with an ordinary
     // ownership transfer.
-    const migration_kind = self.getMigrationKind(to);
+    const migration_kind = transferMigrationKind(self, to, log.block_number);
 
     // Look up the label from cache (falls back to DB on miss)
     if (try self.getCachedV1Label(token_id_hex)) |label| {
@@ -947,6 +947,35 @@ pub fn handleV1ERC721Transfer(self: *Indexer, protocol: models.Protocol, log: rp
 
     const ev_type: models.EventType = if (migration_kind != .none) .name_migrated else .transfer;
     try utils.emitEvent(self, protocol, log, ev_type, null, v1_names.childFromLabelhash(self.root_node, log.topics[3]), event_data);
+}
+
+// Sepolia kept its V1 registrar across V2 redeployments. Only classify the
+// recipient of a V1 token transfer; never subscribe to these contracts' logs.
+fn transferMigrationKind(self: *Indexer, to: Address, block: u64) Indexer.MigrationKind {
+    const configured = self.getMigrationKind(to);
+    if (configured != .none or self.config.network != .sepolia) return configured;
+    const canonical = comptime Address.fromHex("0x57f1887a8bf19b14fc0df6fd9b2acc9af147ea85") catch unreachable;
+    if (!self.config.v1_contracts.base_registrar.eql(canonical)) return .none;
+
+    // contracts-v2/contracts/deployments/sepolia-*/{Locked,Unlocked}MigrationController.json
+    const Deployment = struct { u64, Address, Indexer.MigrationKind };
+    const history = comptime [_]Deployment{
+        .{ 0xa6a808, Address.fromHex("0x056138ef5660f7113a3b0adc08ac3683310e7fbc") catch unreachable, .unlocked },
+        .{ 0xa6a812, Address.fromHex("0xf91c34ed840889ed96f806f882fd50506a336edb") catch unreachable, .locked },
+        .{ 0xaa5709, Address.fromHex("0xd021a69db7f9e276a59cbbccf06e7f1e5434215c") catch unreachable, .unlocked },
+        .{ 0xaa5715, Address.fromHex("0x681802eff57b83edce99d688c023ab1284495176") catch unreachable, .locked },
+        .{ 0xadb467, Address.fromHex("0x2fcf83232b93bd29c59db18aaa1d4b62e9f9fc73") catch unreachable, .unlocked },
+        .{ 0xadb477, Address.fromHex("0x5c39e36a69a9897f08954c71acb1f36e0bd4f409") catch unreachable, .locked },
+        .{ 0xb2aa99, Address.fromHex("0x7ed171bb143a905f56105e4ea146543ecb122f55") catch unreachable, .unlocked },
+        .{ 0xb2aaa5, Address.fromHex("0xab1b57c6ee5e91e6090595c0af14cb9b8bc7773f") catch unreachable, .locked },
+        .{ 0xb45d94, Address.fromHex("0x2a35b94df22cc7354570be2284655e2cdc0e64a2") catch unreachable, .unlocked },
+        .{ 0xb45da4, Address.fromHex("0x6029a063d69b09d23c52a754a90e4fe43adac3a8") catch unreachable, .locked },
+    };
+    for (history) |entry| {
+        if (block < entry[0]) break;
+        if (to.eql(entry[1])) return entry[2];
+    }
+    return .none;
 }
 
 /// Handle V1 Base Registrar NameRegistered event

@@ -382,8 +382,8 @@ pub fn indexAllV1Events(self: *Indexer, protocol: models.Protocol, client: *rpc.
 
             // [3] Name Wrapper (conditional) or [3] Reverse Registrar
             const reverse_registrar_addr = [_]Address{self.config.v1_contracts.reverse_registrar};
+            const name_wrapper_addr = [_]Address{self.config.v1_contracts.name_wrapper};
             if (include_name_wrapper) {
-                const name_wrapper_addr = [_]Address{self.config.v1_contracts.name_wrapper};
                 requests[3] = .{
                     .from_block = @max(chunk_start, NAME_WRAPPER_DEPLOYMENT_BLOCK),
                     .to_block = chunk_end,
@@ -451,7 +451,7 @@ pub fn indexAllV1Events(self: *Indexer, protocol: models.Protocol, client: *rpc.
             const chunk_timer = zsys.milliTimestamp();
             const reverse_idx: usize = if (include_name_wrapper) 4 else 3;
             const groups: V1Groups = .{
-                .controller = batch_results[0],
+                .controller = fromEmitters(batch_results[0], controller_addrs),
                 .base_registrar = batch_results[1],
                 .registry = batch_results[2],
                 .name_wrapper = if (include_name_wrapper) batch_results[3] else &.{},
@@ -608,6 +608,22 @@ fn nsToMs(ns: i128) i64 {
     return @intCast(@divTrunc(ns, std.time.ns_per_ms));
 }
 
+/// Topic signatures alone cannot identify the protocol. Preserve the accepted
+/// order and leave rejected logs in the owning batch for normal cleanup.
+fn fromEmitters(batch: []rpc.Log, emitters: []const Address) []rpc.Log {
+    var n: usize = 0;
+    for (batch) |*log| {
+        if (log.topics.len == 0 or log.address.isZero()) continue;
+        for (emitters) |emitter| {
+            if (!log.address.eql(emitter)) continue;
+            if (log != &batch[n]) std.mem.swap(rpc.Log, log, &batch[n]);
+            n += 1;
+            break;
+        }
+    }
+    return batch[0..n];
+}
+
 /// Dispatch one chunk's V1 logs in chain order, (block, log index), across all five
 /// contract groups, after caching the labels the controller logs carry
 /// (primeControllerLabels). Dispatching group by group (controllers, registrar,
@@ -616,7 +632,18 @@ fn nsToMs(ns: i128) i64 {
 /// one chunk and on the transfer's when split. Shared by live indexing and the
 /// raw-log replay, which is what keeps a `--backfill` identical to a live sync. The
 /// caller owns the write buffer.
-pub fn dispatchV1Groups(self: *Indexer, protocol: models.Protocol, groups: V1Groups) !V1GroupStats {
+pub fn dispatchV1Groups(self: *Indexer, protocol: models.Protocol, batch: V1Groups) !V1GroupStats {
+    if (protocol != .v1) return error.ProtocolMismatch;
+    const c = self.config.v1_contracts;
+    const groups: V1Groups = .{
+        // Controller membership changes over time; validate against the live
+        // request, not the active set at the end of the chain during replay.
+        .controller = batch.controller,
+        .base_registrar = fromEmitters(batch.base_registrar, &.{c.base_registrar}),
+        .registry = fromEmitters(batch.registry, &.{ c.ens_registry, c.old_ens_registry }),
+        .name_wrapper = fromEmitters(batch.name_wrapper, &.{c.name_wrapper}),
+        .reverse_registrar = fromEmitters(batch.reverse_registrar, &.{c.reverse_registrar}),
+    };
     var stats: V1GroupStats = .{};
     try raw_replay.capture(self, protocol, groups.controller, .controller);
     try raw_replay.capture(self, protocol, groups.base_registrar, .base_registrar);

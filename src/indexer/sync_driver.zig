@@ -158,6 +158,7 @@ pub fn closeSyncGateIfNotServing(self: *Indexer, protocols: []const models.Proto
 
 pub fn start(self: *Indexer) !void {
     std.log.info("Indexer starting...", .{});
+    if (self.config.network == .mainnet) try @import("../storage/v1_controllers.zig").seedMainnet(self.database);
 
     self.seedV2Registries() catch |err| {
         std.log.warn("Failed to seed V2 registries (non-fatal): {}", .{err});
@@ -367,6 +368,7 @@ pub fn stop(self: *Indexer) void {
 /// Start indexing a single protocol (for separate process architecture)
 pub fn startSingleProtocol(self: *Indexer, protocol: models.Protocol) !void {
     std.log.info("Single-protocol indexer starting for {s}...", .{protocol.toString()});
+    if (protocol == .v1 and self.config.network == .mainnet) try @import("../storage/v1_controllers.zig").seedMainnet(self.database);
 
     if (protocol == .v2) {
         self.seedV2Registries() catch |err| {
