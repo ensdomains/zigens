@@ -127,6 +127,7 @@ COPY --from=builder /app/zig-out/bin/ /app/
 
 # Copy schema files (needed for database initialization)
 COPY --from=builder /app/schema /app/schema
+COPY --from=builder /app/manifests /app/manifests
 
 # Copy GraphQL schema
 COPY --from=builder /app/schema.graphql /app/schema.graphql

@@ -730,7 +730,7 @@ fn dispatchLog(idx: *Indexer, log: rpc.Log) !bool {
                 return true;
             }
         }
-        inline for (event_config.RESOLVER_EVENTS) |ec| {
+        inline for (event_config.V1_RESOLVER_EVENTS) |ec| {
             if (t0.eql(ec.event_hash)) {
                 try raw_replay.capture(idx, .v1, &.{log}, .resolver);
                 try ec.handler(idx, .v1, log.address, log);

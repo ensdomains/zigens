@@ -14,8 +14,10 @@ const Indexer = @import("indexer.zig").Indexer;
 const utils = @import("utils.zig");
 const discovery_backfill = @import("discovery_backfill.zig");
 const raw_replay = @import("v1/raw_replay.zig");
+const event_config = @import("event_config.zig");
 
 pub fn indexSubregistryEvents(self: *Indexer, protocol: models.Protocol, client: *rpc.Client, from_block: u64, to_block: u64) !void {
+    if (protocol != .v2) return error.ProtocolMismatch;
     // Get the main registry address to exclude it
     const main_registry_addr = self.getEthRegistry(protocol);
     const main_registry_hex = try main_registry_addr.toHex(self.allocator);
@@ -362,6 +364,7 @@ pub fn indexSubregistryEvents(self: *Indexer, protocol: models.Protocol, client:
 }
 
 pub fn indexTransferEvents(self: *Indexer, protocol: models.Protocol, client: *rpc.Client, from_block: u64, to_block: u64) !void {
+    if (protocol != .v2) return error.ProtocolMismatch;
     // We need to track transfers from all registries, but for now we'll focus on the .eth registry
     const eth_registry = self.getEthRegistry(protocol);
 
@@ -468,7 +471,7 @@ pub fn indexLabelStoreEvents(self: *Indexer, protocol: models.Protocol, client: 
 pub fn processResolverChunk(
     self: *Indexer,
     protocol: models.Protocol,
-    logs: []rpc.Log,
+    logs: []const rpc.Log,
     known_resolver_set: ?*const std.AutoHashMap([20]u8, void),
     processed_count: *usize,
     skipped_count: *usize,
@@ -484,6 +487,10 @@ pub fn processResolverChunk(
                 skipped_count.* += 1;
                 continue;
             }
+        }
+        if (!event_config.acceptsResolverTopic(protocol, log.topics[0])) {
+            skipped_count.* += 1;
+            continue;
         }
         try accepted.append(self.allocator, log);
     }
@@ -564,11 +571,7 @@ pub fn indexResolverEvents(self: *Indexer, protocol: models.Protocol, client: *r
 
     std.log.debug("Indexing resolver events with topic-only query (1 RPC call, {d} known resolvers)", .{discovery.all.len});
 
-    // Build event topic array for OR matching (all resolver event types)
-    var event_topics: [Indexer.RESOLVER_EVENTS.len]Hash = undefined;
-    inline for (Indexer.RESOLVER_EVENTS, 0..) |event_cfg, i| {
-        event_topics[i] = event_cfg.event_hash;
-    }
+    const event_topics = event_config.resolverTopics(protocol);
 
     // Topic-only query, no address filter: returns events from ANY contract with
     // matching signatures; known-resolver filtering happens client-side below.
@@ -591,7 +594,7 @@ pub fn indexResolverEvents(self: *Indexer, protocol: models.Protocol, client: *r
             .from_block = chunk_lo,
             .to_block = chunk_hi,
             .addresses = &[_]Address{}, // Empty = no address filter
-            .topic0_or = &event_topics,
+            .topic0_or = event_topics,
         }) catch |err| {
             fetch_ms += zsys.milliTimestamp() - fetch_t;
             // OutOfMemory belongs here with the size errors: a chunk that will
@@ -781,6 +784,7 @@ fn backfillAddressStrings(self: *Indexer, protocol: models.Protocol, client: *rp
 /// This eliminates 2 HTTP round trips and ~100ms of inter-batch sleeps compared to 3 separate calls.
 /// Processing order is preserved: EthRegistry → ETHRegistrar → Datastore (same as sequential).
 pub fn indexPhase1V2Events(self: *Indexer, protocol: models.Protocol, client: *rpc.Client, from_block: u64, to_block: u64) !void {
+    if (protocol != .v2) return error.ProtocolMismatch;
     const eth_registry = self.getEthRegistry(protocol);
 
     // Pre-compute all topic arrays on the stack (pointers must remain valid until batch call returns)
@@ -803,7 +807,7 @@ pub fn indexPhase1V2Events(self: *Indexer, protocol: models.Protocol, client: *r
     const N_REGISTRAR = Indexer.ETH_REGISTRAR_EVENTS.len;
     const N_DS: usize = 2;
 
-    if (protocol == .v2) {
+    {
         const eth_registrar = self.config.v2_contracts.eth_registrar_v2;
         const TOTAL = N_REG + N_REGISTRAR + N_DS;
 
@@ -881,52 +885,6 @@ pub fn indexPhase1V2Events(self: *Indexer, protocol: models.Protocol, client: *r
         }
         for (results[N_REG + N_REGISTRAR + 0]) |log| entries.appendAssumeCapacity(.{ .handler = Indexer.handleSubregistryUpdated, .log = log });
         for (results[N_REG + N_REGISTRAR + 1]) |log| entries.appendAssumeCapacity(.{ .handler = Indexer.handleResolverUpdated, .log = log });
-
-        try utils.dispatchOrdered(self, protocol, entries.items);
-    } else {
-        // L1: No ETH Registrar
-        const TOTAL = N_REG + N_DS;
-
-        var batch: [TOTAL]rpc.Client.BatchGetLogsRequest = undefined;
-
-        inline for (Indexer.ETH_REGISTRY_EVENTS, 0..) |_, i| {
-            batch[i] = .{
-                .from_block = from_block,
-                .to_block = to_block,
-                .address = eth_registry,
-                .topics = &reg_topics[i],
-            };
-        }
-
-        batch[N_REG + 0] = .{ .from_block = from_block, .to_block = to_block, .address = eth_registry, .topics = &ds_topics[0] };
-        batch[N_REG + 1] = .{ .from_block = from_block, .to_block = to_block, .address = eth_registry, .topics = &ds_topics[1] };
-
-        const results = try client.getLogsBatch(&batch);
-        defer utils.deinitBatchResults(self.allocator, results);
-
-        // Per-topic visibility logging
-        var total_registry: usize = 0;
-        inline for (Indexer.ETH_REGISTRY_EVENTS, 0..) |event_cfg, i| {
-            const n = results[i].len;
-            if (n > 0) {
-                std.log.info("    Found {d} {s} event{s}", .{ n, event_cfg.name, if (n == 1) "" else "s" });
-            }
-            total_registry += n;
-        }
-
-        // Sort + dispatch in canonical protocol order (see V2 branch for rationale).
-        var total_count: usize = total_registry;
-        for (results[N_REG..]) |logs| total_count += logs.len;
-
-        var entries: std.ArrayList(utils.DispatchEntry) = .empty;
-        defer entries.deinit(self.allocator);
-        try entries.ensureTotalCapacity(self.allocator, total_count);
-
-        inline for (Indexer.ETH_REGISTRY_EVENTS, 0..) |event_cfg, i| {
-            for (results[i]) |log| entries.appendAssumeCapacity(.{ .handler = event_cfg.handler, .log = log });
-        }
-        for (results[N_REG + 0]) |log| entries.appendAssumeCapacity(.{ .handler = Indexer.handleSubregistryUpdated, .log = log });
-        for (results[N_REG + 1]) |log| entries.appendAssumeCapacity(.{ .handler = Indexer.handleResolverUpdated, .log = log });
 
         try utils.dispatchOrdered(self, protocol, entries.items);
     }

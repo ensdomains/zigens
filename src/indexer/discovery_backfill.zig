@@ -28,6 +28,7 @@ const Address = @import("../types/address.zig").Address;
 const Indexer = @import("indexer.zig").Indexer;
 const utils = @import("utils.zig");
 const raw_replay = @import("v1/raw_replay.zig");
+const event_config = @import("event_config.zig");
 
 pub const RESOLVER_HEAL_TASK = "resolver_init_gaps";
 pub const SUBREGISTRY_HEAL_TASK = "subregistry_init_gaps";
@@ -586,14 +587,10 @@ fn sweepGroup(self: *Indexer, protocol: models.Protocol, client: *rpc.Client, ki
     var result: SweepResult = .{};
     if (to_block < from_block) return result;
 
-    const resolver_topics_len = Indexer.RESOLVER_EVENTS.len;
     const subregistry_topics_len = Indexer.SUBREGISTRY_ENS_EVENTS.len + 1;
-    var topics_buf: [@max(resolver_topics_len, subregistry_topics_len)]Hash = undefined;
+    var topics_buf: [subregistry_topics_len]Hash = undefined;
     const topics: []const Hash = switch (kind) {
-        .resolver => blk: {
-            inline for (Indexer.RESOLVER_EVENTS, 0..) |cfg, i| topics_buf[i] = cfg.event_hash;
-            break :blk topics_buf[0..resolver_topics_len];
-        },
+        .resolver => event_config.resolverTopics(protocol),
         .subregistry => blk: {
             inline for (Indexer.SUBREGISTRY_ENS_EVENTS, 0..) |cfg, i| topics_buf[i] = cfg.event_hash;
             topics_buf[Indexer.SUBREGISTRY_ENS_EVENTS.len] = Indexer.SUBREGISTRY_TRANSFER_EVENT.event_hash;
@@ -665,9 +662,19 @@ fn sweepGroup(self: *Indexer, protocol: models.Protocol, client: *rpc.Client, ki
     return result;
 }
 
-fn dispatch(self: *Indexer, protocol: models.Protocol, kind: Kind, logs: []const rpc.Log) usize {
+fn dispatch(self: *Indexer, protocol: models.Protocol, kind: Kind, batch: []rpc.Log) usize {
+    if (kind == .subregistry and protocol != .v2) return 0;
+    var logs = batch;
     var processed: usize = 0;
     if (kind == .resolver) {
+        // Keep accepted logs in chain order and every allocation owned by the batch.
+        var accepted: usize = 0;
+        for (batch) |*log| {
+            if (log.topics.len == 0 or !event_config.acceptsResolverTopic(protocol, log.topics[0])) continue;
+            if (log != &batch[accepted]) std.mem.swap(rpc.Log, log, &batch[accepted]);
+            accepted += 1;
+        }
+        logs = batch[0..accepted];
         raw_replay.capture(self, protocol, logs, .resolver) catch |err|
             std.log.warn("  raw log capture failed for a resolver sweep chunk: {}", .{err});
     }

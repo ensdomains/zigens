@@ -12,6 +12,18 @@ from it instead of the hardcoded src/contracts.zig switch:
 
     MANIFEST_PATH=manifests/sepolia.zon
 
+For a full Sepolia V1 sync, use docker-compose.sepolia-v1.yml and a fresh
+database. Both services use NETWORK=sepolia, MANIFEST_PATH=/app/manifests/sepolia-v1.zon
+and START_BLOCK=3702721. The dedicated manifest disables V2 indexing. Its
+exclusive initial cursor is 3702720; START_BLOCK is the inclusive resolver
+history floor. An existing checkpoint takes precedence over that cursor.
+Do not reuse a database started at a V2 deployment.
+
+Before starting, check eth_chainId (0xaa36a7) and historical eth_getLogs on
+the chosen endpoint. Blocks 3702721-3702747 include legacy registry Transfers
+at 3702726 and 3702727 and a current registry Transfer at 3702734. Some
+Sepolia RPCs serve recent blocks but prune this range.
+
 When MANIFEST_PATH is empty (the default), behavior is byte-identical to before —
 the code switch (getContractAddresses) is used. Adopt gradually: point staging at
 a reference manifest, confirm identical indexing, then use a manifest edit for the

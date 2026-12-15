@@ -1,0 +1,104 @@
+# Dokploy: set SEPOLIA_V1_RPC_URL and a URL-safe SEPOLIA_V1_PG_PASSWORD.
+x-v1-env: &v1-env
+  NETWORK: sepolia
+  MANIFEST_PATH: /app/manifests/sepolia-v1.zon
+  START_BLOCK: "3702721"
+  DATABASE_BACKEND: postgres
+  DATABASE_URL: postgres://zigens:${SEPOLIA_V1_PG_PASSWORD:?required}@postgres-v1-sepolia:5432/zigens_v1_sepolia
+  DOWNLOAD_RAINBOW: "false"
+  WEBHOOKS_ENABLED: "false"
+
+x-app: &app
+  build:
+    context: .
+    dockerfile: Dockerfile
+  restart: unless-stopped
+  depends_on:
+    postgres-v1-sepolia:
+      condition: service_healthy
+  networks: [ens-network-v1-sepolia, dokploy-network]
+  logging:
+    driver: json-file
+    options: {max-size: "20m", max-file: "5"}
+
+services:
+  postgres-v1-sepolia:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    command: [postgres, -c, shared_buffers=1GB, -c, maintenance_work_mem=256MB, -c, max_wal_size=4GB]
+    shm_size: 512m
+    deploy:
+      resources:
+        limits: {memory: 4g, cpus: "2"}
+    environment:
+      POSTGRES_USER: zigens
+      POSTGRES_PASSWORD: ${SEPOLIA_V1_PG_PASSWORD:?required}
+      POSTGRES_DB: zigens_v1_sepolia
+    volumes:
+      - pg-data-v1-sepolia:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U zigens -d zigens_v1_sepolia"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    networks: [ens-network-v1-sepolia]
+    logging:
+      driver: json-file
+      options: {max-size: "20m", max-file: "3"}
+
+  indexer-v1-sepolia:
+    <<: *app
+    command: ["/app/ensv2-indexer-v1"]
+    deploy:
+      resources:
+        limits: {memory: 4g, cpus: "2"}
+    environment:
+      <<: *v1-env
+      RPC_URL: ${SEPOLIA_V1_RPC_URL:?required}
+      DATABASE_STATEMENT_TIMEOUT: "3600"
+      BATCH_SIZE: ${V1_BATCH_SIZE:-10000}
+      RPC_RATE_LIMIT_PER_SECOND: ${V1_RPC_RATE_LIMIT_PER_SECOND:-25}
+      POLL_INTERVAL: "12"
+      STATUS_PORT: "3006"
+      FINALITY_ENABLED: "true"
+      RAW_LOG_CACHE: "true"
+    healthcheck:
+      test: ["CMD", "/app/healthcheck.sh"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+  api-v1-sepolia:
+    <<: *app
+    command: ["/app/api-entrypoint.sh"]
+    deploy:
+      resources:
+        limits: {memory: 1g, cpus: "1"}
+    environment:
+      <<: *v1-env
+      API_PORT: "5660"
+      DATABASE_POOL_SIZE: "10"
+      RATE_LIMIT_PER_SECOND: "25"
+      TRUSTED_PROXY_HOPS: "1"
+      GRAPHQL_MAX_DEPTH: "10"
+      GRAPHQL_MAX_COST: "10000"
+      RESOLVE_RPC_URL: ${SEPOLIA_V1_RESOLVE_RPC_URL:-${SEPOLIA_V1_RPC_URL:?required}}
+      RESOLVE_LIVE_ENABLED: "true"
+      PRIMARY_VERIFY_ENABLED: "true"
+      RESOLVE_CCIP_ENABLED: "false"
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1:5660/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+networks:
+  ens-network-v1-sepolia:
+    driver: bridge
+  dokploy-network:
+    external: true
+
+volumes:
+  pg-data-v1-sepolia:

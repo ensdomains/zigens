@@ -152,13 +152,14 @@ pub fn skipMalformedEvent(log: rpc.Log, err: anyerror) void {
     std.log.warn("skipping undecodable event at block {d} tx {s} log_index {d}: {}", .{ log.block_number, log.transaction_hash.toHexBuf(&tx_buf), log.log_index, err });
 }
 
-/// Sort entries by (block_number, log_index) and dispatch each to its handler.
-/// Preserves on-protocol event order across different event types within a batch.
+/// Only V2 registry/registrar and transfer batches use this dispatcher.
+/// Reject a misrouted batch before prefetch, undo capture or any handler runs.
 pub fn dispatchOrdered(
     self: *Indexer,
     protocol: models.Protocol,
     entries: []DispatchEntry,
 ) !void {
+    if (protocol != .v2) return error.ProtocolMismatch;
     std.mem.sort(DispatchEntry, entries, {}, dispatchEntryLessThan);
 
     // Dispatch-scoped names prefetch: one IN-list load replaces the

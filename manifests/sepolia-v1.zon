@@ -1,0 +1,42 @@
+// Full V1 history, independent of the V2 fixture deployment in sepolia.zon.
+// Sources: ens-contracts/deployments/sepolia and ens-subgraph/networks.json.
+.{
+    .manifest_version = 1,
+    .chain_id = 11155111,
+    .contracts = .{
+        .{ .name = "temporary_registrar", .address = "0x0000000000000000000000000000000000000000" },
+        .{ .name = "old_ens_registry", .address = "0x94f523b8261b815b87effcf4d18e6abef18d6e4b" },
+        .{ .name = "old_public_resolver", .address = "0x0ceec524b2807841739d3b5e161f5bf1430ffa48" },
+        .{ .name = "ens_registry", .address = "0x00000000000c2e074ec69a0dfb2997ba6c7d2e1e" },
+        .{ .name = "base_registrar", .address = "0x57f1887a8bf19b14fc0df6fd9b2acc9af147ea85" },
+        // LegacyETHRegistrarController (0x7e02...) is discovered via ControllerAdded.
+        .{ .name = "eth_registrar_controller", .address = "0xfb3ce5d01e0f33f41dbb39035db9745962f1f968" },
+        .{ .name = "public_resolver", .address = "0xe99638b40e4fff0129d56f03b55b6bbc4bbe49b5" },
+        .{ .name = "reverse_registrar", .address = "0xa0a1abcdae1a2a4a2ef8e9113ff0e02dd81dc0c6" },
+        .{ .name = "name_wrapper", .address = "0x0635513f179d50a207757e05759cbd106d7dfce8" },
+        .{ .name = "wrapped_eth_registrar_controller", .address = "0xfed6a969aaa60e4961fcd3ebf1a2e8913ac65b72" },
+        .{ .name = "wrapped_eth_registrar_controller_alt", .address = "0x4477cac137f3353ca35060e01e5aeb777a1ca01b" },
+        .{ .name = "universal_resolver", .address = "0xeeeeeeee14d718c2b47d9923deab1335e144eeee" },
+        .{ .name = "root_registry", .address = "0x0000000000000000000000000000000000000000" },
+        .{ .name = "eth_registry", .address = "0x0000000000000000000000000000000000000000" },
+        .{ .name = "eth_registrar_v2", .address = "0x0000000000000000000000000000000000000000" },
+        .{ .name = "eth_renewer_v1", .address = "0x0000000000000000000000000000000000000000" },
+        .{ .name = "eth_label_store", .address = "0x0000000000000000000000000000000000000000" },
+        .{ .name = "eth_reverse_registrar", .address = "0x0000000000000000000000000000000000000000" },
+        .{ .name = "batch_registrar", .address = "0x0000000000000000000000000000000000000000" },
+        .{ .name = "premigration_registrar", .address = "0x0000000000000000000000000000000000000000" },
+        .{ .name = "migration_helper", .address = "0x0000000000000000000000000000000000000000" },
+        // Transfer recipients on the V1 BaseRegistrar, not V2 event sources.
+        .{ .name = "locked_migration_controller", .address = "0x9d922711a70a824c56aeebf23cee08b016779d7f" },
+        .{ .name = "unlocked_migration_controller", .address = "0x2ef97622168416501795149d14ca7c7ae9f5bd47" },
+    },
+    .blocks = .{
+        .v1_deployment_block = 3702731,
+        .v2_deployment_block = 0,
+        .v1_end_block = 0,
+        // The fresh cursor is exclusive. First LegacyENSRegistry block: 3702721.
+        .temp_registrar_start_block = 3702720,
+        .v1_migration_block = 3702728,
+        .name_wrapper_deployment_block = 3790153,
+    },
+}

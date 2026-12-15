@@ -287,6 +287,46 @@ test "ETH registry fetch set covers every PermissionedRegistry event of the depl
     }
 }
 
+test "mainnet V1 controller seeds preserve removals on restart" {
+    const controllers = @import("storage/v1_controllers.zig");
+    const a = std.testing.allocator;
+    var db = try @import("storage/database.zig").Database.init(a, ":memory:");
+    defer db.deinit();
+    try controllers.seedMainnet(&db);
+    const initial = try controllers.getActiveControllers(a, &db);
+    defer a.free(initial);
+    try std.testing.expectEqual(7, initial.len);
+    try controllers.removeController(&db, initial[0], 24_000_000, "0x" ++ "12" ** 32);
+    try controllers.seedMainnet(&db);
+    const restarted = try controllers.getActiveControllers(a, &db);
+    defer a.free(restarted);
+    try std.testing.expectEqualSlices(@import("types/address.zig").Address, initial[1..], restarted);
+}
+
+test "Sepolia V1 starts at the legacy registry and stays isolated through V2 redeployments" {
+    const Indexer = @import("indexer/indexer.zig").Indexer;
+    const driver = @import("indexer/sync_driver.zig");
+    var cfg = try @import("config.zig").Config.fromEnv(std.testing.allocator);
+    defer cfg.deinit();
+    cfg.network = .sepolia;
+    cfg.v1_contracts = try @import("manifest.zig").loadManifest(std.testing.allocator, "manifests/sepolia-v1.zon", .sepolia);
+    const c = cfg.v1_contracts;
+    const cursor = Indexer.eraStart(cfg, .v1);
+    try std.testing.expectEqual(3_702_721, cursor + 1);
+    try std.testing.expectEqual(3_702_728, c.v1_migration_block);
+    try std.testing.expectEqual(3_702_731, c.v1_deployment_block);
+    try std.testing.expectEqual(3_790_153, c.name_wrapper_deployment_block);
+    try std.testing.expect(!c.old_ens_registry.isZero());
+    try std.testing.expectEqual(0, c.v1_end_block);
+    try std.testing.expectEqual(0, c.v2_deployment_block);
+    for ([_]u64{ 11_820_289, 12_287_093 }) |deployment| {
+        for ([_]u64{ deployment - 1, deployment, deployment + 1 }) |from| {
+            const phases = driver.rangePhases(.v1, cursor, c.v1_end_block, deployment, from, from + 9999);
+            try std.testing.expect(phases.v1 and !phases.v2);
+        }
+    }
+}
+
 test "LabelReserved from the main ETH registry creates an owner-less <label>.eth name" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -328,9 +368,14 @@ test "LabelReserved from the main ETH registry creates an owner-less <label>.eth
     data[95] = 8;
     @memcpy(data[96..104], "reserved");
     var topics = [_]Hash{ abi.EventSignatures.label_reserved_hash, token_topic, label_hash, sender_topic };
-    try dispatchV2(&idx, Indexer.ETH_REGISTRY_EVENTS, syntheticLog(eth_registry, topics[0..], data[0..], 200, 1_700_000_200));
+    const reservation = syntheticLog(eth_registry, topics[0..], data[0..], 200, 1_700_000_200);
+    const utils = @import("indexer/utils.zig");
+    var entries = [_]utils.DispatchEntry{.{ .handler = Indexer.handleLabelReserved, .log = reservation }};
+    try std.testing.expectError(error.ProtocolMismatch, utils.dispatchOrdered(&idx, .v1, &entries));
+    try utils.dispatchOrdered(&idx, .v2, &entries);
 
     const nh = try hash_mod.namehash(allocator, "reserved.eth");
+    try std.testing.expect((try database.getNameByNamehashAndProtocol(nh, .v1)) == null);
     var row = (try database.getNameByNamehashAndProtocol(nh, .v2)).?;
     defer row.deinit(database.allocator);
     try std.testing.expectEqualStrings("reserved.eth", row.name.?);
@@ -1569,6 +1614,8 @@ test "V1 --backfill rebuilds from raw_logs exactly what live indexing wrote" {
     };
     var resolver_2017 = [_]rpc.Log{
         try L.log(allocator, resolver, &.{ F.abi.EventSignatures.legacy_addr_changed_hash, sub }, try F.addressWord(allocator, target), 4_000_003),
+        // A shared resolver's V2 permission changes must not enter V1 raw logs or replay.
+        try L.log(allocator, resolver, &.{ F.abi.EventSignatures.eac_roles_changed_hash, sub, owner_topic }, &([_]u8{0} ** 64), 4_000_004),
     };
     var base_2020 = [_]rpc.Log{
         try L.log(allocator, c.base_registrar, &.{ F.abi.EventSignatures.base_registrar_name_registered_hash, alice_label, owner_topic }, &expires, 9_400_000),
@@ -1599,6 +1646,10 @@ test "V1 --backfill rebuilds from raw_logs exactly what live indexing wrote" {
         var type_ns: [F.Indexer.RESOLVER_EVENTS.len]i128 = @splat(0);
         var type_count: [F.Indexer.RESOLVER_EVENTS.len]usize = @splat(0);
         try event_fetchers.processResolverChunk(&idx, .v1, chunk.resolver, null, &processed, &skipped, &type_ns, &type_count);
+        if (chunk.resolver.len > 0) {
+            try std.testing.expectEqual(1, processed);
+            try std.testing.expectEqual(1, skipped);
+        }
         try database.commitTransaction();
     }
 
@@ -1970,7 +2021,72 @@ test "a .eth 2LD NewOwner moves the owner and an ERC721 Transfer only the regist
     }
 }
 
+test "Sepolia mixed registry batch matches V1-only state, raw logs and replay" {
+    const C = ChainOrderFixture;
+    const F = C.F;
+    const sig = F.abi.EventSignatures;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const v1 = try @import("manifest.zig").loadManifest(a, "manifests/sepolia-v1.zon", .sepolia);
+    const v2 = try F.Address.fromHex("0xd4ebcbbdf463c9c45784603db0ddd499bc44a8b4");
+    const eth = try F.hash_mod.namehash(a, "eth");
+    const node = try F.hash_mod.namehash(a, "alice.eth");
+    const label = try F.hash_mod.keccak256(a, "alice");
+    const user = try F.Address.fromHex("0x1111111111111111111111111111111111111111");
+    const next = try F.Address.fromHex("0x2222222222222222222222222222222222222222");
+    const block = 11_900_000;
+    var baseline: ?[]const u8 = null;
+    for ([_]bool{ false, true }) |mixed| {
+        var db = try F.db_mod.Database.init(a, ":memory:");
+        defer db.deinit();
+        var cfg = try @import("config.zig").Config.fromEnv(a);
+        cfg.status_port = null;
+        cfg.webhooks_enabled = false;
+        cfg.network = .sepolia;
+        cfg.raw_log_cache = true;
+        cfg.v1_contracts = v1;
+        cfg.v2_contracts = v1;
+        var idx = try F.Indexer.initSingleProtocol(a, threaded.io(), cfg, &db, .v1, block);
+        defer idx.deinit();
+        try std.testing.expectEqual(0, (try idx.getOrLoadActiveControllers()).len);
+        try idx.rainbow_cache.put(label.bytes, try a.dupe(u8, "alice"));
+        var base = [_]C.rpc.Log{
+            C.logAt(v1.base_registrar, try a.dupe(F.Hash, &.{ sig.base_registrar_name_registered_hash, label, C.addrTopic(user) }), try C.word(a, 1_979_130_095), block - 1, 0),
+        };
+        var registry: std.ArrayList(C.rpc.Log) = .empty;
+        try registry.append(a, C.logAt(v1.ens_registry, try a.dupe(F.Hash, &.{ sig.new_owner_hash, eth, label }), try F.addressWord(a, user), block, 1));
+        if (mixed) {
+            for ([_]F.Hash{ sig.label_reserved_hash, sig.resolver_updated_hash, sig.expiry_updated_hash }, 2..) |topic, i| {
+                try registry.append(a, C.logAt(v2, try a.dupe(F.Hash, &.{ topic, label }), try C.word(a, 0), block, @intCast(i)));
+            }
+        }
+        try registry.append(a, C.logAt(v1.ens_registry, try a.dupe(F.Hash, &.{ sig.registry_transfer_hash, node }), try F.addressWord(a, next), block, 5));
+        // A foreign emitter can also reuse an otherwise valid V1 signature.
+        if (mixed) try registry.append(a, C.logAt(v2, try a.dupe(F.Hash, &.{ sig.registry_transfer_hash, node }), try F.addressWord(a, v2), block, 6));
+        try C.dispatchChunk(&idx, &db, .{ .controller = &.{}, .base_registrar = &base, .registry = registry.items, .name_wrapper = &.{}, .reverse_registrar = &.{} });
+        var row = try F.row(&db, node);
+        defer row.deinit(db.allocator);
+        try std.testing.expect(row.owner.eql(next) and row.registrant.eql(user));
+        try std.testing.expectEqual(3, try @import("storage/raw_logs.zig").count(&db, .v1));
+        const live = try v1Snapshot(a, &db);
+        if (baseline) |expected| try std.testing.expectEqualStrings(expected, live) else baseline = live;
+        try idx.replayEventsToRebuildNames();
+        try std.testing.expectEqualStrings(live, try v1Snapshot(a, &db));
+    }
+}
+
 test "V1 unlocked migration keeps the final registry owner and the migration flag in one chunk" {
+    try checkUnlockedMigration(false);
+}
+
+test "Sepolia V1 recognizes a previous migration controller across redeployments and replay" {
+    try checkUnlockedMigration(true);
+}
+
+fn checkUnlockedMigration(sepolia: bool) !void {
     const C = ChainOrderFixture;
     const F = C.F;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -1982,15 +2098,21 @@ test "V1 unlocked migration keeps the final registry owner and the migration fla
     defer database.deinit();
     var idx = try F.indexer(a, threaded.io(), &database);
     defer idx.deinit();
+    if (sepolia) {
+        idx.config.network = .sepolia;
+        idx.config.v1_contracts = try @import("manifest.zig").loadManifest(a, "manifests/sepolia-v1.zon", .sepolia);
+        idx.config.v2_contracts = idx.config.v1_contracts;
+        idx.config.raw_log_cache = true;
+    }
     const c = idx.config.v1_contracts;
     const sigs = F.abi.EventSignatures;
     const eth = try F.hash_mod.namehash(a, "eth");
     const label = try F.hash_mod.keccak256(a, "v1rtl");
     const node = try F.hash_mod.namehash(a, "v1rtl.eth");
     const user = try F.Address.fromHex("0x1111111111111111111111111111111111111111");
-    const controller = c.unlocked_migration_controller;
+    const controller = if (sepolia) try F.Address.fromHex("0x2a35b94df22cc7354570be2284655e2cdc0e64a2") else c.unlocked_migration_controller;
     const locker = try F.Address.fromHex("0xda021a2c1c2f99574d861ef8c6fa745851beb7f6");
-    const block = 26_282_920;
+    const block: u64 = if (sepolia) 11_900_000 else 26_282_920;
 
     try idx.rainbow_cache.put(label.bytes, try a.dupe(u8, "v1rtl"));
     var registered = [_]C.rpc.Log{
@@ -2014,6 +2136,14 @@ test "V1 unlocked migration keeps the final registry owner and the migration fla
     try std.testing.expect(row.migrated);
     try std.testing.expect(row.registrant.eql(locker));
     try std.testing.expect(row.owner.eql(locker));
+    if (sepolia) {
+        const live = try v1Snapshot(a, &database);
+        try idx.replayEventsToRebuildNames();
+        try std.testing.expectEqualStrings(live, try v1Snapshot(a, &database));
+        var replayed = try F.row(&database, node);
+        defer replayed.deinit(database.allocator);
+        try std.testing.expect(replayed.migrated and replayed.owner.eql(locker));
+    }
 }
 
 test "relinkMigratedV2Names links an unlocked migration without carrying wrapper state" {
