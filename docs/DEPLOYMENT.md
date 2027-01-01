@@ -218,7 +218,8 @@ sqlite3 "$DB" "SELECT COUNT(*) FROM names;"                                # ind
 sqlite3 "$DB" "SELECT * FROM events ORDER BY timestamp DESC LIMIT 10;"     # recent events
 ```
 
-The GraphQL `_meta { block { number } hasIndexingErrors }` field also reports sync head + error state.
+The GraphQL field `_meta.block.number` reports the highest synced block number across V1 and V2.
+`_meta.hasIndexingErrors` currently always returns `false`. Check the [indexer logs](#logs) for indexing errors.
 
 ### Logs
 ```bash
